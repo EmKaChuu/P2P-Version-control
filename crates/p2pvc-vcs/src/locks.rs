@@ -2,8 +2,8 @@
 //!
 //! A lock record `{path, owner, time, sig}` says that `owner` (a public key in hex) edits `path`. The records are
 //! kept in `.p2pvc/locks.json`; the network layer signs, verifies and broadcasts them (this crate never checks
-//! signatures, so callers must only insert records they verified). Two records for one path conflict: the earliest
-//! `time` wins, ties are broken by the smaller owner id.
+//! signatures, so callers must only insert records they verified). Two records for one path conflict: the first one
+//! stored wins and is only replaced after `remove_lock` (timestamps are chosen by the signer, so they never decide).
 //!
 //! Which files are lockable comes from `.p2pvcattributes` (`lockable` / `-lockable`); without a rule, every file that
 //! is detected as binary is lockable. On checkout, lockable files not locked by this device's identity become
@@ -39,13 +39,6 @@ pub struct LockRecord {
     pub time: u64,
     /// Hex signature by `owner` (checked by the network layer).
     pub sig: String,
-}
-
-impl LockRecord {
-    /// Whether `self` wins a conflict against `other` (earliest time, then smallest owner id).
-    pub fn beats(&self, other: &LockRecord) -> bool {
-        (self.time, &self.owner) < (other.time, &other.owner)
-    }
 }
 
 /// Makes the file read-only (`true`) or writable (`false`).
@@ -186,18 +179,18 @@ impl Repo {
         Ok(self.read_locks()?.remove(path))
     }
 
-    /// Stores a (verified) lock record unless a better one exists for the path. `true` when `rec` is now the lock of
-    /// its path.
+    /// Stores a (verified) lock record when the path has no lock yet (first seen wins: the signer-chosen `time` is
+    /// never used to take a lock away from its holder). `true` when `rec`'s owner now holds the lock of its path;
+    /// `false` when somebody else already holds it. Only `remove_lock` releases a lock.
     pub fn put_lock(&self, rec: &LockRecord) -> Result<bool> {
         if !valid_path(&rec.path) {
             return Err(Error::msg(format!("invalid lock path: {}", rec.path)));
         }
         let mut table = self.read_locks()?;
         match table.get(&rec.path) {
-            Some(old) if old == rec => return Ok(true),
-            Some(old) if old.beats(rec) => return Ok(false),
+            Some(old) => return Ok(old.owner == rec.owner),
             None if table.len() >= MAX_LOCKS => return Err(Error::msg("too many locks")),
-            _ => {}
+            None => {}
         }
         table.insert(rec.path.clone(), rec.clone());
         self.write_locks(&table)?;
@@ -277,24 +270,18 @@ mod tests {
     }
 
     #[test]
-    fn earliest_wins_ties_by_owner() {
-        assert!(rec("a", "b", 1).beats(&rec("a", "a", 2)));
-        assert!(rec("a", "a", 5).beats(&rec("a", "b", 5)));
-        assert!(!rec("a", "b", 5).beats(&rec("a", "a", 5)));
-    }
-
-    #[test]
-    fn table_resolves_conflicts_and_persists() {
+    fn first_seen_lock_stays_whatever_the_timestamp() {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::init(dir.path()).unwrap();
         assert!(repo.put_lock(&rec("x/a.bin", "bb", 10)).unwrap());
         assert!(!repo.put_lock(&rec("x/a.bin", "aa", 11)).unwrap(), "a later lock loses");
-        assert!(repo.put_lock(&rec("x/a.bin", "cc", 9)).unwrap(), "an earlier lock wins");
-        assert_eq!(repo.lock_for("x/a.bin").unwrap().unwrap().owner, "cc");
+        assert!(!repo.put_lock(&rec("x/a.bin", "cc", 1)).unwrap(), "a backdated lock does not take it over");
+        assert_eq!(repo.lock_for("x/a.bin").unwrap().unwrap().owner, "bb");
         assert!(repo.put_lock(&rec("../evil", "aa", 1)).is_err());
-        assert!(!repo.remove_lock("x/a.bin", Some("bb")).unwrap(), "only the holder releases");
+        assert!(!repo.remove_lock("x/a.bin", Some("aa")).unwrap(), "only the holder releases");
         assert_eq!(repo.locks().unwrap().len(), 1);
-        assert!(repo.remove_lock("x/a.bin", Some("cc")).unwrap());
+        assert!(repo.remove_lock("x/a.bin", Some("bb")).unwrap());
         assert!(repo.locks().unwrap().is_empty());
+        assert!(repo.put_lock(&rec("x/a.bin", "cc", 1)).unwrap(), "free again");
     }
 }

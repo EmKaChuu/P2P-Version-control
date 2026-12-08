@@ -6,6 +6,12 @@
 //! repository id may never change. A merge commit may carry the file of one of its other parents unchanged, since
 //! that parent was checked on its own.
 //!
+//! Merge rule (all histories must descend from the pinned genesis, see [`verify_history`], so every parent is itself
+//! a validated commit of the one true history): relative to the FIRST parent, an unchanged list is fine; a list
+//! identical to another parent's list is fine (it was validated there, an owner made that change); any other change
+//! needs the author to be an owner per the first parent's list. An unrelated history can never be a parent, because
+//! its root differs from the genesis and is rejected.
+//!
 //! Remote history is verified when it is fetched; `Repo::mark_verified` remembers commits that passed, so each commit
 //! is examined once. The local commit path asks [`can_commit`] first, so a read-only member gets a clear error
 //! instead of a commit the others would reject.
@@ -71,19 +77,91 @@ pub fn check_commit(repo: &Repo, id: &ChunkId, commit: &Commit) -> std::result::
     Ok(())
 }
 
-/// Checks every commit reachable from `tip` that was not verified before; marks them verified when all pass.
-pub fn verify_history(repo: &Repo, tip: &ChunkId) -> std::result::Result<(), String> {
+/// Root commits (with their authors) reachable from `tip`, following every parent.
+fn roots_of(repo: &Repo, tip: &ChunkId) -> std::result::Result<Vec<(ChunkId, String)>, String> {
     let mut seen = HashSet::new();
     let mut pending = vec![*tip];
-    let mut passed = Vec::new();
+    let mut roots = Vec::new();
     while let Some(id) = pending.pop() {
-        if repo.is_verified(&id) || !seen.insert(id) {
+        if !seen.insert(id) {
             continue;
         }
         let commit = repo.read_commit(&id).map_err(|e| format!("cannot read commit {}: {e}", short_id(&id.to_hex())))?;
-        check_commit(repo, &id, &commit)?;
+        if commit.parents.is_empty() {
+            roots.push((id, commit.author.to_ascii_lowercase()));
+        }
         pending.extend(commit.parents.iter().copied());
-        passed.push(id);
+    }
+    Ok(roots)
+}
+
+/// Pins the genesis of a repository that has local history but no pin yet (repositories made before the pin
+/// existed, and our own first commit): the history reachable from HEAD must have exactly one root.
+pub fn pin_local_genesis(repo: &Repo) -> std::result::Result<(), String> {
+    if repo.genesis().map_err(|e| e.to_string())?.is_some() {
+        return Ok(());
+    }
+    let Some(head) = repo.head_commit().map_err(|e| e.to_string())? else { return Ok(()) };
+    pin_single_root(repo, &head)
+}
+
+fn pin_single_root(repo: &Repo, tip: &ChunkId) -> std::result::Result<(), String> {
+    let roots = roots_of(repo, tip)?;
+    match roots.as_slice() {
+        [(root, founder)] => repo.pin_genesis(root, founder).map_err(|e| e.to_string()),
+        _ => Err(format!("the history has {} root commits instead of one (an unrelated history was mixed in)", roots.len())),
+    }
+}
+
+/// Checks every commit reachable from `tip` that was not verified before; marks them verified when all pass.
+///
+/// Genesis pin: the repository's root commit is pinned locally (`Repo::genesis`) the first time a history is
+/// accepted (the first verified fetch of a clone, or our own first commit). Every later history must descend from
+/// exactly that root; a history with any other root commit (an unrelated history that merely names the same
+/// `repo_id`) is rejected, so nobody can graft in a history in which they declared themselves owner.
+///
+/// Together with [`check_commit`] this gives the merge rule: every commit reachable from the genesis was checked
+/// against the member list of its first parent (so an unrelated parent never exists), a merge may only carry the
+/// list of another, equally validated parent unchanged, and any other change needs an owner (per the first parent).
+pub fn verify_history(repo: &Repo, tip: &ChunkId) -> std::result::Result<(), String> {
+    let mut pinned = repo.genesis().map_err(|e| e.to_string())?.map(|(g, _)| g);
+    if pinned.is_none() {
+        // Local history comes first: it decides the genesis of a repository that predates the pin.
+        pin_local_genesis(repo)?;
+        pinned = repo.genesis().map_err(|e| e.to_string())?.map(|(g, _)| g);
+    }
+    let mut seen = HashSet::new();
+    let mut pending = vec![*tip];
+    let mut passed = Vec::new();
+    let mut roots = Vec::new();
+    while let Some(id) = pending.pop() {
+        // Without a pin the roots are not known yet, so the whole closure is walked (verified commits included).
+        if (pinned.is_some() && repo.is_verified(&id)) || !seen.insert(id) {
+            continue;
+        }
+        let commit = repo.read_commit(&id).map_err(|e| format!("cannot read commit {}: {e}", short_id(&id.to_hex())))?;
+        if commit.parents.is_empty() {
+            if pinned.is_some_and(|g| g != id) {
+                return Err(format!(
+                    "commit {} by {} rejected: it is a root commit different from this repository's genesis {} (unrelated history)",
+                    short_id(&id.to_hex()),
+                    short_id(&commit.author),
+                    short_id(&pinned.expect("checked").to_hex())
+                ));
+            }
+            roots.push((id, commit.author.to_ascii_lowercase()));
+        }
+        if !repo.is_verified(&id) {
+            check_commit(repo, &id, &commit)?;
+            passed.push(id);
+        }
+        pending.extend(commit.parents.iter().copied());
+    }
+    if pinned.is_none() {
+        let [(root, founder)] = roots.as_slice() else {
+            return Err(format!("the history has {} root commits instead of one (an unrelated history was mixed in)", roots.len()));
+        };
+        repo.pin_genesis(root, founder).map_err(|e| e.to_string())?;
     }
     for id in passed {
         repo.mark_verified(&id).map_err(|e| e.to_string())?;

@@ -138,6 +138,37 @@ impl Repo {
         Ok(write_atomic(&path, b"")?)
     }
 
+    /// The pinned genesis of this repository: its root commit and the founder (author of that commit). Local
+    /// configuration (`.p2pvc/genesis`, never versioned or synced); `None` until it is pinned.
+    pub fn genesis(&self) -> Result<Option<(ChunkId, String)>> {
+        let text = match fs::read_to_string(self.meta.join("genesis")) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let (mut genesis, mut founder) = (None, None);
+        for line in text.lines() {
+            match line.split_once('=').map(|(k, v)| (k.trim(), v.trim().trim_matches('"'))) {
+                Some(("genesis", v)) => genesis = ChunkId::from_hex(v),
+                Some(("founder", v)) => founder = Some(v.to_ascii_lowercase()),
+                _ => {}
+            }
+        }
+        match (genesis, founder) {
+            (Some(g), Some(f)) => Ok(Some((g, f))),
+            _ => Err(Error::Format("genesis file is damaged".into())),
+        }
+    }
+
+    /// Pins the genesis. Pinning the same commit again is a no-op; a different one is refused.
+    pub fn pin_genesis(&self, commit: &ChunkId, founder: &str) -> Result<()> {
+        if let Some((old, _)) = self.genesis()? {
+            return if old == *commit { Ok(()) } else { Err(Error::msg("this repository already has a different genesis commit")) };
+        }
+        let text = format!("genesis = \"{}\"\nfounder = \"{}\"\n", commit.to_hex(), founder.to_ascii_lowercase());
+        Ok(write_atomic(&self.meta.join("genesis"), text.as_bytes())?)
+    }
+
     fn remote_dir(&self, peer: &str) -> Result<PathBuf> {
         if !valid_peer(peer) {
             return Err(Error::msg(format!("invalid remote name: {peer}")));

@@ -10,7 +10,7 @@ use p2pvc_net::locks::{lock_path, sign_lock, unlock_path};
 use p2pvc_net::mem::{connect, Side};
 use p2pvc_net::policy::repo_topic;
 use p2pvc_net::proto::LockEvent;
-use p2pvc_net::repoinfo::{RepoInfo, Role};
+use p2pvc_net::repoinfo::{Member, RepoInfo, Role};
 use p2pvc_net::session::{Admit, Provider, RemotePeer, RepoCtx, StaticHub};
 use p2pvc_net::sync::{commit_signed, fetch, merge_diverged, merge_signed, update_branches};
 use p2pvc_vcs::{Advance, MergeOutcome, Repo, Side as Pick};
@@ -184,6 +184,72 @@ async fn a_seed_that_did_not_write_a_commit_can_serve_it_but_not_forge_roles() {
     assert!(report.errors.join("\n").contains("read-only"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unrelated_history_merged_in_cannot_make_the_attacker_owner() {
+    let (ia, ib) = (identity(1), identity(2));
+    let (repo_a, repo_b, _da, _db) = two_members(&ia, &ib, Role::Write).await;
+    // Both sides pinned the genesis (the root commit) when they first accepted the history.
+    let root = repo_a.read_commit(&repo_a.head_commit().unwrap().unwrap()).unwrap().parents[0];
+    assert_eq!(repo_a.genesis().unwrap().unwrap(), (root, ia.id()));
+    assert_eq!(repo_b.genesis().unwrap().unwrap(), (root, ia.id()));
+
+    // The attacker B builds an unrelated history: own root commit, same repo_id, B declared the owner.
+    let de = tempfile::tempdir().unwrap();
+    let evil_repo = Repo::init(de.path()).unwrap();
+    let real = RepoInfo::load(repo_a.root()).unwrap().unwrap();
+    RepoInfo { version: real.version, repo_id: real.repo_id.clone(), members: vec![Member { id: ib.id(), role: Role::Owner }] }.save(de.path()).unwrap();
+    write(de.path(), "evil.txt", b"evil\n");
+    let evil_tip = commit_signed(&evil_repo, &ib, "my own root").unwrap();
+    let evil_repo = Arc::new(evil_repo);
+    assert!(evil_repo.read_commit(&evil_tip).unwrap().parents.is_empty());
+
+    // Fetching it is refused (the objects land in the store, the ref does not), and so is merging it locally.
+    let report = fetch_from(&identity(8), &repo_b, &ib, &evil_repo).await;
+    assert!(report.remote.is_empty(), "{:?}", report.remote);
+    assert!(report.errors.join("\n").contains("genesis"), "{:?}", report.errors);
+    let err = merge_signed(&repo_b, &ib, &evil_tip, "graft").unwrap_err().to_string();
+    assert!(err.contains("genesis"), "{err}");
+
+    // A hostile client merges it anyway, taking the evil member list, and publishes the merge commit.
+    let sign = |p: &[u8]| ib.sign(p);
+    repo_b.merge(&evil_tip, "graft", &ib.id(), Some(&sign)).unwrap();
+    for c in repo_b.merge_conflicts().unwrap() {
+        repo_b.resolve_conflict(&c.path, Some(Pick::Theirs)).unwrap();
+    }
+    let graft = forced_commit(&repo_b, &ib, "graft");
+    assert_eq!(repo_b.read_commit(&graft).unwrap().parents.len(), 2);
+    let report = fetch_from(&ia, &repo_a, &ib, &repo_b).await;
+    assert!(report.remote.is_empty(), "the graft must not be accepted: {:?}", report.remote);
+    let msg = report.errors.join("\n");
+    assert!(msg.contains("genesis") && msg.contains("unrelated"), "{msg}");
+    assert_ne!(repo_a.head_commit().unwrap(), Some(graft));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_of_two_validated_branches_keeps_an_owners_member_change() {
+    let (ia, ib) = (identity(1), identity(2));
+    let (repo_a, repo_b, da, db) = two_members(&ia, &ib, Role::Write).await;
+    // The owner adds a reader on one branch while the writer works on another.
+    let mut info = RepoInfo::load(da.path()).unwrap().unwrap();
+    info.set_member(&identity(7).id(), Role::Read).unwrap();
+    info.save(da.path()).unwrap();
+    commit_signed(&repo_a, &ia, "owner adds a reader").unwrap();
+    write(db.path(), "b.txt", b"b\n");
+    commit_signed(&repo_b, &ib, "writer works").unwrap();
+
+    let report = fetch_from(&ib, &repo_b, &ia, &repo_a).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    let updates = update_branches(&repo_b, &report, false);
+    let merged = merge_diverged(&repo_b, &ib, &updates);
+    let Ok(MergeOutcome::Merged { commit }) = merged[0].outcome.clone() else { panic!("{:?}", merged[0]) };
+    assert_eq!(RepoInfo::load(db.path()).unwrap().unwrap().role_of(&identity(7).id()), Some(Role::Read));
+
+    // The owner's side accepts the writer's merge commit that carries the owner's list.
+    let report = fetch_from(&ia, &repo_a, &ib, &repo_b).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.remote[0].tip, commit);
+}
+
 fn wait_for(what: &str, cond: impl Fn() -> bool) {
     let deadline = std::time::Instant::now() + WAIT;
     while !cond() {
@@ -208,27 +274,38 @@ async fn locks_travel_over_the_sync_channel_and_conflicts_resolve_by_time() {
     wait_for("the lock list", || repo_b.lock_for(path).unwrap().as_ref() == Some(&rec_a));
     assert!(lock_path(&repo_b, &ib, &REPO_ID, path).unwrap_err().to_string().contains("already locked"));
 
-    // B has an even earlier lock (clock skew); both sides settle on it: the earliest timestamp wins.
+    // B backdates a record (earlier timestamp): first seen wins, so neither side gives A's lock up.
     let rec_b = sign_lock(&ib, &REPO_ID, path, rec_a.time - 10);
-    assert!(repo_b.put_lock(&rec_b).unwrap());
+    assert!(!repo_b.put_lock(&rec_b).unwrap());
     peer_a_for_b.send_lock(&rec_b).unwrap();
-    wait_for("the earlier lock to win on A", || repo_a.lock_for(path).unwrap().as_ref() == Some(&rec_b));
-    // The late one coming back does not change anything.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(repo_a.lock_for(path).unwrap().as_ref(), Some(&rec_a));
     peer_b_for_a.send_lock(&rec_a).unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(repo_b.lock_for(path).unwrap().as_ref(), Some(&rec_b));
-    assert!(!repo_b.is_read_only(path), "B holds the lock: writable");
-    assert!(repo_a.is_read_only(path), "A lost it: read-only again");
+    assert_eq!(repo_b.lock_for(path).unwrap().as_ref(), Some(&rec_a));
+    assert!(!repo_a.is_read_only(path), "A still holds the lock: writable");
+    assert!(repo_b.is_read_only(path), "B never got it");
 
-    // Same timestamp: the smaller id wins on both sides.
-    let (lo, hi) = if ia.id() < ib.id() { (&ia, &ib) } else { (&ib, &ia) };
+    // Two competing records for a free path in one list: the smaller signature hash wins, in any order, and a
+    // later list with the other one changes nothing.
     let tie_path = "assets/other.bin";
-    let (r_hi, r_lo) = (sign_lock(hi, &REPO_ID, tie_path, 1_000_000), sign_lock(lo, &REPO_ID, tie_path, 1_000_000));
-    for repo in [&repo_a, &repo_b] {
-        repo.put_lock(&r_hi).unwrap();
-        repo.put_lock(&r_lo).unwrap();
-        assert_eq!(repo.lock_for(tie_path).unwrap().unwrap().owner, lo.id());
+    let now = p2pvc_net::util::now_secs();
+    let (r_a, r_b) = (sign_lock(&ia, &REPO_ID, tie_path, now), sign_lock(&ib, &REPO_ID, tie_path, now));
+    let want = if blake3::hash(r_a.sig.as_bytes()).as_bytes() < blake3::hash(r_b.sig.as_bytes()).as_bytes() { r_a.clone() } else { r_b.clone() };
+    let other = if want == r_a { r_b.clone() } else { r_a.clone() };
+    for (repo, list, me) in [(&repo_a, vec![r_a.clone(), r_b.clone()], &ia), (&repo_b, vec![r_b.clone(), r_a.clone()], &ib)] {
+        repo.set_identity(&identity(9).id()); // a list never carries my own locks back to me, so look as a third party
+        assert!(p2pvc_net::locks::apply(repo, &REPO_ID, &LockEvent::List(list)).is_empty());
+        assert_eq!(repo.lock_for(tie_path).unwrap().as_ref(), Some(&want));
+        p2pvc_net::locks::apply(repo, &REPO_ID, &LockEvent::List(vec![other.clone()]));
+        assert_eq!(repo.lock_for(tie_path).unwrap().as_ref(), Some(&want));
+        repo.set_identity(&me.id());
     }
+
+    // A record older than a week does not take a free path.
+    let stale = sign_lock(&ia, &REPO_ID, "assets/stale.bin", now - 8 * 24 * 3600);
+    assert!(!p2pvc_net::locks::apply(&repo_b, &REPO_ID, &LockEvent::Lock(stale)).is_empty());
+    assert!(repo_b.lock_for("assets/stale.bin").unwrap().is_none());
 
     // Forged, foreign and non-member locks are ignored.
     let stranger = identity(9);
@@ -242,22 +319,23 @@ async fn locks_travel_over_the_sync_channel_and_conflicts_resolve_by_time() {
     std::thread::sleep(Duration::from_millis(200));
     assert!(repo_a.lock_for("x.bin").unwrap().is_none() && repo_a.lock_for("z.bin").unwrap().is_none());
 
-    // A is an owner and may break B's lock, B may not break A's; the unlock travels to the other side.
-    let blocked = unlock_path(&repo_a, &ia, &REPO_ID, path, false).unwrap_err().to_string();
-    assert!(blocked.contains("--force"), "{blocked}");
-    let un = unlock_path(&repo_a, &ia, &REPO_ID, path, true).unwrap();
-    assert_eq!(un.by, ia.id());
-    peer_b_for_a.send_unlock(&un).unwrap();
-    wait_for("the unlock", || repo_b.lock_for(path).unwrap().is_none());
-    assert!(repo_b.is_read_only(path));
-    // a writer cannot break an owner's lock
-    let mine = lock_path(&repo_a, &ia, &REPO_ID, "assets/model.bin").unwrap();
-    assert_eq!(mine.owner, ia.id());
-    let err = unlock_path(&repo_b, &ib, &REPO_ID, path, true).unwrap_err().to_string();
-    assert!(err.contains("not locked"), "{err}"); // B's table does not know the new lock yet
-    repo_b.put_lock(&mine).unwrap();
+    // A writer cannot break an owner's lock.
     let err = unlock_path(&repo_b, &ib, &REPO_ID, path, true).unwrap_err().to_string();
     assert!(err.contains("only they or an owner"), "{err}");
+
+    // A is an owner and may break B's lock (here on another path), but only with --force; the unlock travels on.
+    let b_path = "assets/b-only.bin";
+    let rec_b2 = lock_path(&repo_b, &ib, &REPO_ID, b_path).unwrap();
+    peer_a_for_b.send_lock(&rec_b2).unwrap();
+    wait_for("B's lock on A", || repo_a.lock_for(b_path).unwrap().as_ref() == Some(&rec_b2));
+    let blocked = unlock_path(&repo_a, &ia, &REPO_ID, b_path, false).unwrap_err().to_string();
+    assert!(blocked.contains("--force"), "{blocked}");
+    let un = unlock_path(&repo_a, &ia, &REPO_ID, b_path, true).unwrap();
+    assert_eq!(un.by, ia.id());
+    peer_b_for_a.send_unlock(&un).unwrap();
+    wait_for("the unlock", || repo_b.lock_for(b_path).unwrap().is_none());
+    // the path is free again, so anybody (even with an older timestamp) may take it now
+    assert!(repo_a.put_lock(&sign_lock(&ia, &REPO_ID, b_path, rec_b2.time)).unwrap());
 }
 
 fn lines(n: usize) -> Vec<u8> {

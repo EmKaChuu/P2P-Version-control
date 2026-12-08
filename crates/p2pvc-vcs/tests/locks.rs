@@ -54,9 +54,9 @@ fn commit_refuses_lockable_files_without_my_lock() {
     let err = repo.commit("sneaky", ME).unwrap_err().to_string();
     assert!(err.contains("art/model.bin") && err.contains("lock"), "{err}");
 
-    // somebody else's (earlier) lock wins and blocks me
+    // somebody else's lock (first seen) wins and blocks me
     assert!(repo.put_lock(&lock("art/model.bin", OTHER, 50)).unwrap());
-    assert!(!repo.put_lock(&lock("art/model.bin", ME, 100)).unwrap(), "the later lock loses");
+    assert!(!repo.put_lock(&lock("art/model.bin", ME, 10)).unwrap(), "even a backdated lock loses");
     let err = repo.commit("blocked", ME).unwrap_err().to_string();
     assert!(err.contains("locked by"), "{err}");
     // the lock holder may commit the file

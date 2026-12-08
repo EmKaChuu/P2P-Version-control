@@ -1,9 +1,11 @@
 //! Signed file locks on top of the repository's lock table (`.p2pvc/locks.json`, see `p2pvc_vcs::LockRecord`).
 //!
 //! A lock record is signed by its owner, so any peer may relay it. A receiver accepts a record when the signature
-//! is valid and the owner has the write (or owner) role in the member list; conflicting records for one path are
-//! resolved by the table (earliest time wins, ties by id). A lock is released by its owner, or broken by an owner of
-//! the repository.
+//! is valid and the owner has the write (or owner) role in the member list. Conflicting records for one path are
+//! resolved first-seen: a stored lock is never replaced by another owner's record, whatever its (signer-chosen)
+//! timestamp; records older than a week are refused when they would take a free path. Two competing records
+//! arriving in one `LockList` settle on the smaller signature hash. A lock is released by its owner, or broken by an
+//! owner of the repository (`unlock --force`).
 
 use crate::identity::{verify, Identity};
 use crate::proto::{lock_payload, unlock_payload, LockEvent, Unlock};
@@ -15,6 +17,14 @@ use p2pvc_vcs::{LockRecord, Repo};
 
 /// Records dated further than this into the future are refused (a bogus clock would win every conflict).
 const MAX_FUTURE_SECS: u64 = 24 * 3600;
+
+/// Records older than this are refused when they would become the lock of a path nobody holds yet.
+const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+
+/// Deterministic tie-break for simultaneous first arrival: hash of the signature (not chosen freely by the signer).
+fn tie_key(rec: &LockRecord) -> [u8; 32] {
+    *blake3::hash(rec.sig.as_bytes()).as_bytes()
+}
 
 fn valid_path(p: &str) -> bool {
     sanitize_rel_path(p).is_some_and(|(n, _)| n == p)
@@ -79,6 +89,12 @@ pub fn apply(repo: &Repo, repo_id: &[u8; 32], event: &LockEvent) -> Vec<String> 
             refused.push(format!("{}: {why}", rec.path));
             return;
         }
+        // First seen wins: an existing lock is never replaced (see `Repo::put_lock`), so a record only needs the
+        // age check when it would become the lock of a free path.
+        if repo.lock_for(&rec.path).ok().flatten().is_none() && rec.time.saturating_add(MAX_AGE_SECS) < now_secs() {
+            refused.push(format!("{}: lock record is too old", rec.path));
+            return;
+        }
         // A peer's stale table must not resurrect a lock I released: my own locks come from me.
         if from_list && me.as_deref() == Some(rec.owner.as_str()) && repo.lock_for(&rec.path).ok().flatten().is_none_or(|l| l.owner != rec.owner) {
             return;
@@ -89,7 +105,13 @@ pub fn apply(repo: &Repo, repo_id: &[u8; 32], event: &LockEvent) -> Vec<String> 
     };
     match event {
         LockEvent::Lock(rec) => take(rec, false),
-        LockEvent::List(list) => list.iter().for_each(|rec| take(rec, true)),
+        LockEvent::List(list) => {
+            // Conflicting records of one path in the same list: the stored lock wins (put_lock), else the smaller
+            // signature hash, so every peer settles on the same record whatever the order in the list.
+            let mut sorted: Vec<&LockRecord> = list.iter().collect();
+            sorted.sort_by_cached_key(|r| (r.path.clone(), tie_key(r)));
+            sorted.into_iter().for_each(|rec| take(rec, true));
+        }
         LockEvent::Unlock(un) => {
             if let Err(why) = verify_unlock(repo_id, un, &info) {
                 refused.push(format!("{}: {why}", un.path));

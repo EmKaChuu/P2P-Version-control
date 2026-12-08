@@ -6,7 +6,7 @@ use crate::identity::{short_id, Identity};
 use crate::node::{Node, PeerSet};
 use crate::policy::RepoPolicy;
 use crate::repoinfo::{RepoInfo, REPO_FILE};
-use crate::roles::{can_commit, verify_history};
+use crate::roles::{can_commit, pin_local_genesis, verify_history};
 use crate::session::RemotePeer;
 use crate::{Error, Result};
 use p2pvc_chunkstore::ChunkId;
@@ -35,6 +35,8 @@ pub fn commit_signed(repo: &Repo, identity: &Identity, message: &str) -> Result<
     let sign = |payload: &[u8]| identity.sign(payload);
     let id = repo.commit_with(message, &author, Some(&sign))?;
     repo.mark_verified(&id)?; // we just checked our own role
+    // Our own history defines the genesis when nothing is pinned yet (the very first commit).
+    pin_local_genesis(repo).map_err(Error::msg)?;
     Ok(id)
 }
 
@@ -42,6 +44,8 @@ pub fn commit_signed(repo: &Repo, identity: &Identity, message: &str) -> Result<
 /// made by members with write access; a fast-forward needs no role.
 pub fn merge_signed(repo: &Repo, identity: &Identity, theirs: &ChunkId, message: &str) -> Result<MergeOutcome> {
     repo.set_identity(&identity.id());
+    // Never merge a history that does not descend from this repository's genesis or fails the role checks.
+    verify_history(repo, theirs).map_err(Error::msg)?;
     if let Some(ours) = repo.head_commit()? {
         if !repo.is_ancestor(&ours, theirs)? && !repo.is_ancestor(theirs, &ours)? {
             can_commit(repo, &identity.id())?;
