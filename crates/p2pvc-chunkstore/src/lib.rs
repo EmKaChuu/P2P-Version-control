@@ -25,6 +25,22 @@ const FORMAT_RAW: u8 = 0;
 const FORMAT_ZSTD: u8 = 1;
 const ZSTD_LEVEL: i32 = 3;
 
+/// Largest decoded object `get` will return. Chunks are at most `MAX_CHUNK`; trees and commits
+/// share the store, so the limit is generous. Guards against decompression bombs.
+pub const MAX_OBJECT_SIZE: usize = 64 * 1024 * 1024;
+
+/// Streams a zstd payload, failing as soon as the decoded output would exceed `limit` bytes.
+fn decode_zstd_limited(payload: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+    let decoder = zstd::stream::read::Decoder::new(payload)?;
+    let mut out = Vec::new();
+    // Read one byte past the limit so an oversized object is detected rather than truncated.
+    decoder.take(limit as u64 + 1).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("decoded size exceeds {limit} bytes")));
+    }
+    Ok(out)
+}
+
 /// BLAKE3 hash of an object or chunk.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ChunkId(pub [u8; 32]);
@@ -134,11 +150,27 @@ impl ChunkStore {
     }
 
     /// Reads an object and verifies that its hash matches `id`.
+    /// Objects decoding to more than [`MAX_OBJECT_SIZE`] bytes are rejected.
     pub fn get(&self, id: &ChunkId) -> io::Result<Vec<u8>> {
-        let raw = fs::read(self.path_of(id))?;
+        self.get_limited(id, MAX_OBJECT_SIZE)
+    }
+
+    /// Like [`get`](Self::get), with an explicit limit on the decoded size.
+    fn get_limited(&self, id: &ChunkId, limit: usize) -> io::Result<Vec<u8>> {
+        let path = self.path_of(id);
+        // A stored object is at most one format byte plus `limit` bytes (raw fallback), so a
+        // larger file cannot be valid; reject it before reading it into memory.
+        if fs::metadata(&path)?.len() > limit as u64 + 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("object {id}: stored size exceeds limit")));
+        }
+        let raw = fs::read(&path)?;
         let data = match raw.split_first() {
-            Some((&FORMAT_RAW, rest)) => rest.to_vec(),
-            Some((&FORMAT_ZSTD, rest)) => zstd::decode_all(rest)?,
+            Some((&FORMAT_RAW, rest)) if rest.len() <= limit => rest.to_vec(),
+            Some((&FORMAT_RAW, _)) => {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!("object {id}: size exceeds limit")))
+            }
+            Some((&FORMAT_ZSTD, rest)) => decode_zstd_limited(rest, limit)
+                .map_err(|e| io::Error::new(e.kind(), format!("object {id}: {e}")))?,
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("object {id}: unknown format"))),
         };
         if ChunkId::of(&data) != *id {
@@ -212,6 +244,30 @@ mod tests {
         let path = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
         fs::write(path, [FORMAT_RAW, b'x', b'y']).unwrap();
         assert!(store.get(&id).is_err());
+    }
+
+    #[test]
+    fn get_rejects_decompression_bomb_and_oversized_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ChunkStore::open(dir.path()).unwrap();
+        // 10 KiB of zeros compresses to a few bytes but must not decode past a 1 KiB limit.
+        let zeros = vec![0u8; 10 * 1024];
+        let bomb = zstd::encode_all(&zeros[..], ZSTD_LEVEL).unwrap();
+        let id = ChunkId::of(&zeros);
+        let path = store.path_of(&id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, [&[FORMAT_ZSTD][..], &bomb[..]].concat()).unwrap();
+        let err = store.get_limited(&id, 1024).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // The same object is accepted when the limit covers it.
+        assert_eq!(store.get_limited(&id, 10 * 1024).unwrap(), zeros);
+
+        // A raw (uncompressed) object above the limit is rejected too.
+        let raw_id = ChunkId::of(&zeros);
+        let raw_path = store.path_of(&raw_id);
+        fs::write(&raw_path, [&[FORMAT_RAW][..], &zeros[..]].concat()).unwrap();
+        assert!(store.get_limited(&raw_id, 1024).is_err());
+        assert_eq!(store.get_limited(&raw_id, 10 * 1024).unwrap(), zeros);
     }
 
     #[test]
