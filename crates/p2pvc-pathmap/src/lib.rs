@@ -1,6 +1,6 @@
 //! Path mapping: makes absolute paths inside project files independent of the device.
 //!
-//! * [`roots`]: token declarations (`.p2pvc/roots.toml`) and the per-device mapping (`.p2pvc/local/roots.toml`).
+//! * [`roots`]: token declarations (`.p2pvcroots.toml`, versioned) and the per-device mapping (`.p2pvc/local/roots.toml`).
 //! * [`detect`]: finds absolute paths in text and records their style.
 //! * [`rewrite`]: commit-time canonicalization (`D:\proj\a.txt` -> `{PROJECT}/a.txt`) and checkout-time expansion
 //!   back into the original style; see the module docs for the token syntax.
@@ -26,5 +26,5 @@ pub use mapper::{PathMapper, MAX_MAPPED_SIZE};
 pub use missing::{Candidate, Confidence, FileIndex, Wanted};
 pub use report::{scan_folder, FileReport, FolderReport, PathRef};
 pub use rewrite::{canonicalize_str, expand_str, Canonicalized, Expanded, Rewrite, Skipped};
-pub use roots::{add_search_dir, declare_root, is_valid_token, set_local_root, RootInfo, RootMap, RootPath, RootPrefix, PROJECT};
+pub use roots::{add_search_dir, declare_root, DECL_FILE, is_valid_token, set_local_root, RootInfo, RootMap, RootPath, RootPrefix, PROJECT};
 pub use suggest::{suggest_roots, Suggestion};

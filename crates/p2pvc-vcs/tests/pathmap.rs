@@ -93,14 +93,14 @@ fn remapping_invalidates_the_scan_cache() {
     set_local_root(root, "LIB", r"D:\proj").unwrap();
     write(root, "a.txt", b"x=D:/proj/a\n");
     write(root, "b.txt", b"plain");
-    age(root, &["a.txt", "b.txt"]);
-    assert_eq!(repo.status_with_stats().unwrap().1.hashed, 2);
+    age(root, &["a.txt", "b.txt", ".p2pvcroots.toml"]);
+    assert_eq!(repo.status_with_stats().unwrap().1.hashed, 3);
     let (_, stats) = repo.status_with_stats().unwrap();
-    assert_eq!((stats.hashed, stats.cached), (0, 2));
+    assert_eq!((stats.hashed, stats.cached), (0, 3));
     set_local_root(root, "LIB", r"E:\elsewhere").unwrap();
     let (st, stats) = repo.status_with_stats().unwrap();
-    assert_eq!((stats.hashed, stats.cached), (2, 0));
-    assert_eq!(st.added.len(), 2);
+    assert_eq!((stats.hashed, stats.cached), (3, 0));
+    assert_eq!(st.added.len(), 3); // a.txt, b.txt and the versioned .p2pvcroots.toml
 }
 
 #[test]
@@ -112,12 +112,13 @@ fn unmapped_token_survives_checkout_and_status() {
     write(a, "x.cfg", b"p=D:/proj/a.txt\n");
     repo_a.commit("c", "t").unwrap();
 
-    // device B declares LIB but has not mapped it yet
+    // device B receives the LIB declaration but has not mapped it yet
     let repo_b = Repo::init(b).unwrap();
     copy_dir(&a.join(".p2pvc").join("objects"), &b.join(".p2pvc").join("objects"));
     fs::copy(a.join(".p2pvc/refs/heads/main"), b.join(".p2pvc/refs/heads/main")).unwrap();
-    p2pvc_pathmap::declare_root(b, "LIB", None).unwrap();
+    // the declaration travels with the repository (.p2pvcroots.toml), nothing to declare on B
     repo_b.checkout("main", true).unwrap();
+    assert_eq!(p2pvc_pathmap::RootMap::load(b).unwrap().unmapped(), vec!["LIB"]);
     assert_eq!(fs::read_to_string(b.join("x.cfg")).unwrap(), "p={LIB}/a.txt\n");
     assert!(repo_b.status().unwrap().is_clean());
 }

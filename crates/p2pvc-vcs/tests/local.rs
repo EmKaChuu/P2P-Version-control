@@ -177,3 +177,43 @@ fn discover_finds_parent_repo() {
     assert_eq!(Repo::discover(dir.path().join("a/b")).unwrap().root(), dir.path());
     assert!(Repo::init(dir.path()).is_err());
 }
+
+/// Creates a directory link (symlink, or a symlink to a folder on Windows); `false` when not permitted.
+fn make_dir_link(target: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    let r = std::os::windows::fs::symlink_dir(target, link).or_else(|_| {
+        // a junction needs no privilege
+        let ok = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(link).arg(target).output().is_ok_and(|o| o.status.success());
+        if ok { Ok(()) } else { Err(std::io::Error::other("mklink failed")) }
+    });
+    #[cfg(unix)]
+    let r = std::os::unix::fs::symlink(target, link);
+    r.is_ok()
+}
+
+#[test]
+fn checkout_never_writes_or_deletes_through_linked_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let repo = Repo::init(root).unwrap();
+    write(root, "keep.txt", b"k");
+    let c0 = repo.commit("base", "t").unwrap();
+    write(root, "d/a.txt", b"one");
+    let c1 = repo.commit("one", "t").unwrap();
+    write(root, "d/a.txt", b"two");
+    repo.commit("two", "t").unwrap();
+    // replace the folder by a link to a folder outside of the working tree
+    fs::remove_dir_all(root.join("d")).unwrap();
+    fs::write(outside.path().join("a.txt"), b"precious").unwrap();
+    if !make_dir_link(outside.path(), &root.join("d")) {
+        eprintln!("SKIPPED: cannot create links");
+        return; // no privilege to create links on this machine
+    }
+    // writing: restoring d/a.txt must be refused and leave the outside file alone
+    assert!(repo.checkout(&c1.to_hex(), true).is_err());
+    assert_eq!(fs::read(outside.path().join("a.txt")).unwrap(), b"precious");
+    // deleting: a commit without d/a.txt must not delete the file behind the link
+    assert!(repo.checkout(&c0.to_hex(), true).is_err());
+    assert_eq!(fs::read(outside.path().join("a.txt")).unwrap(), b"precious");
+}

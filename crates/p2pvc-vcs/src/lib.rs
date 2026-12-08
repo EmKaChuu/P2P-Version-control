@@ -25,6 +25,6 @@ pub use error::{Error, Result};
 pub use objects::{Blob, Commit, Kind, Tree, TreeEntry};
 pub use p2pvc_chunkstore::{ChunkId, ChunkRef};
 pub use refs::Head;
-pub use repo::{Repo, Status};
+pub use repo::{Repo, Status, MAX_TREE_ENTRIES};
 pub use scan::ScanStats;
 pub use text::is_text;

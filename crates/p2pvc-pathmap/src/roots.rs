@@ -1,9 +1,11 @@
-//! Root tokens: the repository declares token names (`.p2pvc/roots.toml`, versioned); every device maps
-//! them to absolute local folders (`.p2pvc/local/roots.toml`, never versioned). `PROJECT` is implicit and
-//! always the repository root.
+//! Root tokens: the repository declares token names in `.p2pvcroots.toml` at the repository root (a normal,
+//! versioned file next to `.p2pvcignore`); every device maps them to absolute local folders in
+//! `.p2pvc/local/roots.toml` (never versioned). `PROJECT` is implicit and always the repository root.
+//! A legacy `.p2pvc/roots.toml` (never versioned, because `.p2pvc` is skipped) is still read; declarations in
+//! `.p2pvcroots.toml` win.
 //!
 //! ```toml
-//! # .p2pvc/roots.toml
+//! # .p2pvcroots.toml
 //! [roots.ASSETS]
 //! description = "Shared asset library"
 //!
@@ -142,7 +144,15 @@ pub struct RootMap {
     search: Vec<RootPath>,
 }
 
+/// Versioned token declarations.
+pub const DECL_FILE: &str = ".p2pvcroots.toml";
+
 fn decl_path(repo: &Path) -> PathBuf {
+    repo.join(DECL_FILE)
+}
+
+/// Pre-versioning location of the declarations; read-only.
+fn legacy_decl_path(repo: &Path) -> PathBuf {
     repo.join(META_DIR).join("roots.toml")
 }
 
@@ -176,15 +186,17 @@ fn project_root(repo: &Path) -> Result<RootPath> {
 }
 
 impl RootMap {
-    /// Reads `.p2pvc/roots.toml` and `.p2pvc/local/roots.toml` of the repository folder `repo`.
+    /// Reads `.p2pvcroots.toml` (and the legacy `.p2pvc/roots.toml`) and `.p2pvc/local/roots.toml` of the
+    /// repository folder `repo`.
     pub fn load(repo: &Path) -> Result<RootMap> {
-        let decl: DeclFile = read_toml(&decl_path(repo))?;
+        let mut decl: DeclFile = read_toml(&legacy_decl_path(repo))?;
+        decl.roots.extend(read_toml::<DeclFile>(&decl_path(repo))?.roots);
         let local: LocalFile = read_toml(&local_path(repo))?;
         let mut map = RootMap { declared: BTreeMap::new(), resolved: BTreeMap::new(), search: Vec::new() };
         map.resolved.insert(PROJECT.into(), project_root(repo)?);
         for (token, d) in decl.roots {
             if !is_valid_token(&token) {
-                return Err(Error::Config(format!("invalid token name in roots.toml: {token}")));
+                return Err(Error::Config(format!("invalid token name in the roots declarations: {token}")));
             }
             map.declared.insert(token, d.description);
         }
@@ -260,13 +272,17 @@ impl RootMap {
     }
 }
 
-/// Declares `token` in the versioned `.p2pvc/roots.toml` (keeps an existing description when `description` is `None`).
+/// Declares `token` in the versioned `.p2pvcroots.toml` (keeps an existing description when `description` is `None`).
 pub fn declare_root(repo: &Path, token: &str, description: Option<&str>) -> Result<()> {
     if !is_valid_token(token) {
         return Err(Error::Invalid(format!("invalid token name (use A-Z, 0-9, _; max 32): {token}")));
     }
     let path = decl_path(repo);
     let mut decl: DeclFile = read_toml(&path)?;
+    if decl.roots.is_empty() {
+        // First write: carry over declarations from the legacy unversioned file.
+        decl.roots = read_toml::<DeclFile>(&legacy_decl_path(repo))?.roots;
+    }
     let entry = decl.roots.entry(token.to_string()).or_default();
     if let Some(d) = description {
         entry.description = Some(d.to_string());

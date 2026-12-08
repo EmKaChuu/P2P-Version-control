@@ -72,8 +72,10 @@ fn canonical_form_and_style_flags() {
     assert_eq!(canon("D:/proj", &r), "{PROJECT|e}/");
     assert_eq!(canon("D:/proj/", &r), "{PROJECT}/");
     assert_eq!(canon(r"\\nas\share\lib\m.fbx", &r), "{ASSETS|b}/m.fbx");
-    // host written in another case cannot be restored byte for byte: left alone
-    assert_eq!(canon(r"\\NAS\SHARE\LIB\m.fbx", &r), r"\\NAS\SHARE\LIB\m.fbx");
+    // host written in another case: the original root text is recorded inline
+    let c = canon(r"\\NAS\SHARE\LIB\m.fbx", &r);
+    assert_eq!(c, "{ASSETS|bc:%5C%5CNAS%5CSHARE%5CLIB}/m.fbx");
+    assert_eq!(expand(&c, &r), r"\\NAS\SHARE\LIB\m.fbx");
 }
 
 #[test]
@@ -121,12 +123,55 @@ fn outside_roots_untouched_and_longest_root_wins() {
 }
 
 #[test]
-fn irregular_and_case_mismatch_are_skipped_not_corrupted() {
-    let r = roots(r"D:\proj", &[]);
-    let c = canonicalize_str(r"a=D:\proj/mixed\x b=D:\PROJ\case", &r);
-    assert!(c.rewrites.is_empty());
-    assert_eq!(c.skipped.len(), 2);
-    assert_eq!(c.text, r"a=D:\proj/mixed\x b=D:\PROJ\case");
+fn mixed_separators_below_the_root_are_rewritten_verbatim() {
+    let r = roots(r"D:\redm-server", &[]);
+    let src = r"plugin-dir=D:\redm-server\mariadb/lib/plugin";
+    let c = canonicalize_str(src, &r);
+    assert!(c.skipped.is_empty(), "{:?}", c.skipped);
+    assert_eq!(c.text, r"plugin-dir={PROJECT|bm}/\mariadb/lib/plugin");
+    assert_eq!(expand(&c.text, &r), src);
+    // another device keeps the remainder as written
+    let other = roots(r"E:\w\srv", &[]);
+    assert_eq!(expand(&c.text, &other), r"plugin-dir=E:\w\srv\mariadb/lib/plugin");
+    // forward-slash root style with a backslash below it
+    let f = canonicalize_str(r"x=D:/redm-server/a\b/c y", &r);
+    assert_eq!(expand(&f.text, &r), r"x=D:/redm-server/a\b/c y");
+    assert!(f.text.starts_with("x={PROJECT|m}/"));
+    // mixed separators inside the root itself, and dot segments, are still skipped
+    let r2 = roots(r"D:\redm\server", &[]);
+    let n = canonicalize_str(r"a=D:\redm/server\x b=D:\redm\server\a/../b", &r2);
+    assert!(n.rewrites.is_empty(), "{:?}", n.rewrites);
+    assert_eq!(n.skipped.len(), 2);
+}
+
+#[test]
+fn case_differences_in_the_root_roundtrip_on_the_same_device() {
+    let r = roots(r"D:\redm-server", &[]);
+    let src = r"a=d:\RedM-Server\x b=D:/REDM-SERVER/y/z c=D:\redm-server\ok d=D:\redm-serverX\no";
+    let c = canonicalize_str(src, &r);
+    assert!(c.skipped.is_empty());
+    assert_eq!(c.rewrites.len(), 3); // `redm-serverX` is not a directory-boundary match
+    assert!(c.text.contains(r"{PROJECT|blc:d:%5CRedM-Server}/x"), "{}", c.text);
+    assert_eq!(expand(&c.text, &r), src);
+    // case inside a mixed-separator path too
+    let m = canonicalize_str(r"p=D:\Redm-Server\a/b", &r);
+    assert_eq!(expand(&m.text, &r), r"p=D:\Redm-Server\a/b");
+    // other device: its own root exactly as configured
+    let other = roots(r"E:\Work", &[]);
+    assert_eq!(expand(&c.text, &other), r"a=e:\Work\x b=E:/Work/y/z c=E:\Work\ok d=D:\redm-serverX\no");
+    // recorded casing is not used for a different root
+    assert_eq!(expand("{PROJECT|c:D%3A%5CELSEWHERE}/x", &r), "D:/redm-server/x");
+}
+
+#[test]
+fn crafted_tokens_do_not_escape_the_root() {
+    let r = roots(r"D:\proj", &[("ASSETS", r"E:\lib")]);
+    for t in ["{ASSETS}/../../Users/x", "{PROJECT}/a/./b", "{PROJECT}//x", r"{PROJECT|m}/\a/../b", "{PROJECT|m}/a/b", "{PROJECT|e}/a"] {
+        let e = expand_str(t, &r);
+        assert_eq!(e.text, t, "{t}");
+        assert_eq!(e.expanded, 0);
+    }
+    assert_eq!(expand("{ASSETS}/a/b", &r), "E:/lib/a/b");
 }
 
 #[test]
@@ -271,6 +316,8 @@ fn roots_files_roundtrip() {
     let m = RootMap::load(repo).unwrap();
     assert_eq!(m.unmapped(), vec!["ASSETS"]);
     assert!(m.get("ASSETS").is_none());
+    assert!(repo.join(DECL_FILE).is_file(), "declarations are a versioned repo-root file");
+    assert!(!repo.join(".p2pvc").join("roots.toml").exists());
     set_local_root(repo, "ASSETS", "d:/Biblioteka/").unwrap();
     set_local_root(repo, "NEWONE", r"\\nas\share").unwrap();
     assert!(set_local_root(repo, "PROJECT", r"D:\x").is_err());
@@ -337,4 +384,18 @@ fn folder_scan_reports_without_modifying() {
     assert!(foreign.contains(&"C:/buildbot/mariadb/lib/plugin") && foreign.contains(&r"D:\\Biblioteka\\models"));
     let suggestions = suggest_roots(&report, m.roots());
     assert_eq!(suggestions.iter().map(|s| (s.token.as_str(), s.path.as_str())).collect::<Vec<_>>(), vec![("BUILDBOT", r"C:\buildbot"), ("MODELS", r"D:\Biblioteka\models")]);
+}
+
+#[test]
+fn legacy_declarations_are_still_read_and_migrated() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    fs::create_dir_all(repo.join(".p2pvc")).unwrap();
+    fs::write(repo.join(".p2pvc").join("roots.toml"), "[roots.OLD]\ndescription = \"legacy\"\n").unwrap();
+    let m = RootMap::load(repo).unwrap();
+    assert_eq!(m.unmapped(), vec!["OLD"]);
+    set_local_root(repo, "NEW", r"E:\new").unwrap();
+    let text = fs::read_to_string(repo.join(DECL_FILE)).unwrap();
+    assert!(text.contains("OLD") && text.contains("NEW"), "{text}");
+    assert!(fs::read_to_string(repo.join(".p2pvc").join("local").join("roots.toml")).unwrap().contains("E:"));
 }

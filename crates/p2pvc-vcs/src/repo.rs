@@ -14,6 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const META_DIR: &str = ".p2pvc";
 
+/// Upper bound on the number of entries (files and folders) read from one tree; trees are untrusted once they
+/// come from the network, and a tree may repeat the same subtree many times.
+pub const MAX_TREE_ENTRIES: usize = 5_000_000;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Writes a small metadata file via a dot-prefixed temp file and a rename.
@@ -98,7 +102,7 @@ impl Repo {
         &self.root
     }
 
-    /// Path mapper with the roots of this repository and device (`.p2pvc/roots.toml`, `.p2pvc/local/roots.toml`).
+    /// Path mapper with the roots of this repository and device (`.p2pvcroots.toml`, `.p2pvc/local/roots.toml`).
     /// Commits store canonical file content; checkout expands it back to this device's paths.
     pub fn mapper(&self) -> Result<p2pvc_pathmap::PathMapper> {
         Ok(p2pvc_pathmap::PathMapper::load(&self.root)?)
@@ -117,12 +121,13 @@ impl Repo {
     }
 
     /// Flattens a tree into `path -> file`, validating every name read back from storage.
-    fn flatten_tree(&self, id: &ChunkId, prefix: &str, depth: usize, out: &mut Files) -> Result<()> {
+    fn flatten_tree(&self, id: &ChunkId, prefix: &str, depth: usize, out: &mut Files, budget: &mut usize) -> Result<()> {
         if depth > MAX_DEPTH {
             return Err(Error::Format("tree too deep".into()));
         }
         let tree: Tree = self.get_obj(id)?;
         for e in tree.entries {
+            *budget = budget.checked_sub(1).ok_or_else(|| Error::Format("tree has too many entries".into()))?;
             let name = match sanitize_rel_path(&e.name) {
                 Some((n, segs)) if segs.len() == 1 && n == e.name => n,
                 _ => return Err(Error::Format(format!("unsafe path in tree: {:?}", e.name))),
@@ -132,15 +137,20 @@ impl Repo {
                 Kind::File => {
                     out.insert(path, FileMeta { blob: e.id, exec: e.exec });
                 }
-                Kind::Dir => self.flatten_tree(&e.id, &path, depth + 1, out)?,
+                Kind::Dir => self.flatten_tree(&e.id, &path, depth + 1, out, budget)?,
             }
         }
         Ok(())
     }
 
     pub(crate) fn commit_files(&self, commit: &ChunkId) -> Result<Files> {
+        self.commit_files_limited(commit, MAX_TREE_ENTRIES)
+    }
+
+    /// [`commit_files`](Self::commit_files) with an injectable entry limit.
+    pub(crate) fn commit_files_limited(&self, commit: &ChunkId, max_entries: usize) -> Result<Files> {
         let mut out = Files::new();
-        self.flatten_tree(&self.read_commit(commit)?.tree, "", 0, &mut out)?;
+        self.flatten_tree(&self.read_commit(commit)?.tree, "", 0, &mut out, &mut max_entries.clone())?;
         Ok(out)
     }
 
@@ -232,5 +242,25 @@ impl Repo {
         }
         out.sort_by(|a, b| b.1.time.cmp(&a.1.time));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_entry_limit_is_enforced() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repo::init(dir.path()).unwrap();
+        for i in 0..5 {
+            fs::write(dir.path().join(format!("f{i}.txt")), format!("{i}")).unwrap();
+        }
+        fs::create_dir(dir.path().join("d")).unwrap();
+        fs::write(dir.path().join("d").join("x.txt"), "x").unwrap();
+        let id = repo.commit("m", "t").unwrap();
+        assert_eq!(repo.commit_files_limited(&id, 7).unwrap().len(), 6); // 5 files + folder + 1 nested file
+        assert!(repo.commit_files_limited(&id, 6).is_err());
+        assert_eq!(repo.commit_files(&id).unwrap().len(), 6);
     }
 }

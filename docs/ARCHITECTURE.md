@@ -76,9 +76,11 @@ Plus `electron/` (main + preload, cienka warstwa nad `p2pvc-node`) i `frontend/`
 - Fallback przy trudnym NAT: relay (do ustalenia po etapie 3).
 
 ## 6. Mapowanie ścieżek (pathmap) — funkcja kluczowa
-1. **Korzenie (roots)**: repozytorium deklaruje tokeny w `.p2pvc/roots.toml`
-   (np. `PROJECT`, `ASSETS`, `ENGINE`). Każde urządzenie ma lokalną, nie
-   wersjonowaną tabelę `token → ścieżka` (np. `ASSETS = D:\Biblioteka`).
+1. **Korzenie (roots)**: repozytorium deklaruje tokeny w pliku `.p2pvcroots.toml` w korzeniu repo
+   (obok `.p2pvcignore` i `.p2pvcattributes`; plik zwykły, wersjonowany, więc deklaracje docierają na inne
+   urządzenia; np. `PROJECT`, `ASSETS`, `ENGINE`). Każde urządzenie ma lokalną, nie wersjonowaną tabelę
+   `token → ścieżka` w `.p2pvc/local/roots.toml` (np. `ASSETS = D:\Biblioteka`). Dawny `.p2pvc/roots.toml`
+   jest nadal czytany (migracja); `p2pvc roots set` dopisuje brakujący token do `.p2pvcroots.toml`.
 2. **Postać kanoniczna w repo**: przy commicie ścieżki absolutne w plikach
    tekstowych pasujące do lokalnego korzenia są zamieniane na `{ASSETS}/...`
    (separator `/`). Plik w repo jest więc niezależny od urządzenia.
@@ -119,6 +121,14 @@ Konfigurowalne per urządzenie: pełna historia, częściowy klon (obiekty na
 Prosty interfejs narzędziowy: drzewo plików ze statusem, historia, porównanie,
 blokady, mapowanie korzeni, lista peerów. Później integracja z Eksploratorem
 (ikony nakładki, menu kontekstowe).
+
+### 8a. Wymagania UI od użytkownika (2026-12-08)
+- Po dołączeniu do repozytorium w sieci P2P: kreator „wskaż folder” — wybór lokalnego folderu
+  projektu (pusty → pełne pobranie; istniejący → dopasowanie/porównanie z repo), potem
+  ustawienie lokalnych korzeni (propozycje z `roots suggest`, brakujące tokeny podświetlone).
+- Zaufani znajomi w UI: dodawanie po kodzie zaproszenia / ID (Ed25519) z weryfikacją
+  odcisku klucza, lista znajomych z obecnością online, nadawanie ról w repozytoriach
+  (wzorowane na kontaktach i zaproszeniach Funicular: `contacts.js`, `inviteCode.js`).
 
 ## 9. Etapy
 1. **Szkielet**: workspace, `p2pvc-shared` (port path_guard/sanitize), CI testów, CLI `p2pvc`.

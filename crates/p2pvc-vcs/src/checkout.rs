@@ -14,6 +14,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static RESTORE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the metadata describes a symlink, or on Windows any reparse point (junction, mount point, ...).
+fn is_link(md: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    md.file_type().is_symlink()
+}
+
+/// Refuses paths whose existing ancestor folders below `root` (or the file itself) are links: writing or deleting
+/// through a symlink/junction could leave the working tree. Missing components are fine (they will be created as
+/// real folders). `root` itself may be a link.
+pub(crate) fn ensure_no_links(root: &Path, rel: &str) -> Result<()> {
+    let mut cur = root.to_path_buf();
+    for part in rel.split('/') {
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(md) if is_link(&md) => return Err(Error::msg(format!("refusing to follow a link inside the working tree: {rel}"))),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// The chunk list must add up to the declared size (blob metadata may come from an untrusted peer).
+fn check_blob(blob: &Blob) -> Result<()> {
+    let total: u64 = blob.chunks.iter().map(|c| u64::from(c.len)).sum();
+    if total != blob.size {
+        return Err(Error::Format(format!("blob size {} does not match its chunks ({total})", blob.size)));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn set_exec(path: &Path, exec: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -30,6 +69,8 @@ impl Repo {
     /// Writes one file from its blob via a temp file, verifying the whole-file hash.
     fn restore_file(&self, mapper: &PathMapper, rel: &str, meta: &FileMeta) -> Result<()> {
         let blob: Blob = self.get_obj(&meta.blob)?;
+        check_blob(&blob)?;
+        ensure_no_links(&self.root, rel)?;
         let dest = self.root.join(rel);
         if dest.is_dir() {
             return Err(Error::msg(format!("cannot overwrite directory with file: {rel}")));
@@ -42,11 +83,20 @@ impl Repo {
             let mut file = fs::File::create(&tmp)?;
             let mut hasher = blake3::Hasher::new();
             // Files small enough for path rewriting are assembled in memory first; larger ones are streamed.
-            let buffered = blob.size <= MAX_MAPPED_SIZE as u64;
+            let mut buffered = blob.size <= MAX_MAPPED_SIZE as u64;
             let mut buf = Vec::new();
             for chunk in &blob.chunks {
                 let data = self.store.get(&chunk.id)?;
+                if data.len() as u64 != u64::from(chunk.len) {
+                    return Err(Error::Format(format!("chunk length mismatch in {rel}")));
+                }
                 hasher.update(&data);
+                if buffered && buf.len() + data.len() > MAX_MAPPED_SIZE {
+                    // Never buffer more than the mapping limit: fall back to plain streaming.
+                    file.write_all(&buf)?;
+                    buf = Vec::new();
+                    buffered = false;
+                }
                 if buffered {
                     buf.extend_from_slice(&data);
                 } else {
@@ -71,18 +121,20 @@ impl Repo {
         written
     }
 
-    /// Removes a file and then its parent folders while they are empty.
-    fn remove_tracked(&self, rel: &str) {
+    /// Removes a file and then its parent folders while they are empty. Never goes through (or removes) a link.
+    fn remove_tracked(&self, rel: &str) -> Result<()> {
+        ensure_no_links(&self.root, rel)?;
         let path = self.root.join(rel);
         if fs::remove_file(&path).is_ok() {
             let mut dir = path.parent();
             while let Some(d) = dir.filter(|d| *d != self.root) {
-                if fs::remove_dir(d).is_err() {
+                if fs::symlink_metadata(d).map_or(true, |md| is_link(&md)) || fs::remove_dir(d).is_err() {
                     break;
                 }
                 dir = d.parent();
             }
         }
+        Ok(())
     }
 
     /// A branch name or a full hex commit id -> (branch, commit).
@@ -108,7 +160,7 @@ impl Repo {
         let wanted = self.commit_files(&commit)?;
         let mut index = scan.index;
         for path in current.keys().filter(|p| !wanted.contains_key(*p)) {
-            self.remove_tracked(path);
+            self.remove_tracked(path)?;
             index.remove(path);
         }
         for (path, meta) in &wanted {
@@ -143,5 +195,50 @@ impl Repo {
             return Err(Error::msg(format!("no such branch: {name}")));
         }
         self.checkout(name, force)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p2pvc_chunkstore::{ChunkId, ChunkRef};
+
+    #[test]
+    fn plain_paths_pass_the_link_check() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a").join("b")).unwrap();
+        fs::write(dir.path().join("a").join("b").join("f.txt"), "x").unwrap();
+        assert!(ensure_no_links(dir.path(), "a/b/f.txt").is_ok());
+        assert!(ensure_no_links(dir.path(), "a/new/deeper/f.txt").is_ok());
+        assert!(ensure_no_links(dir.path(), "missing.txt").is_ok());
+    }
+
+    #[test]
+    fn linked_ancestor_is_rejected_when_links_can_be_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let link = dir.path().join("lnk");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(outside.path(), &link).or_else(|_| {
+            // a junction needs no privilege
+            let ok = std::process::Command::new("cmd").arg("/C").arg("mklink").arg("/J").arg(&link).arg(outside.path()).output().is_ok_and(|o| o.status.success());
+            if ok { Ok(()) } else { Err(std::io::Error::other("mklink failed")) }
+        });
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(outside.path(), &link);
+        if made.is_err() {
+            return; // no privilege to create links here
+        }
+        assert!(ensure_no_links(dir.path(), "lnk/f.txt").is_err());
+        assert!(ensure_no_links(dir.path(), "lnk").is_err());
+    }
+
+    #[test]
+    fn blob_size_must_match_chunks() {
+        let id = ChunkId::of(b"c");
+        let ok = Blob { chunks: vec![ChunkRef { id, len: 3 }, ChunkRef { id, len: 4 }], size: 7, hash: id };
+        assert!(check_blob(&ok).is_ok());
+        assert!(check_blob(&Blob { size: 6, ..ok.clone() }).is_err());
+        assert!(check_blob(&Blob { size: u64::MAX, ..ok }).is_err());
     }
 }

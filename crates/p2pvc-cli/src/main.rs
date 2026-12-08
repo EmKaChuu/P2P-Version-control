@@ -33,6 +33,22 @@ fn format_time(secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+/// Makes untrusted text safe to print: control characters (C0, DEL, C1, including ESC) become visible escapes, so
+/// a commit author, message or file name cannot drive the terminal.
+fn escape_ctrl(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c) => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn short(id: &ChunkId) -> String {
     id.to_hex()[..12].to_string()
 }
@@ -87,14 +103,14 @@ fn paths_cmd(repo: &Repo, rest: &[String]) -> p2pvc_vcs::Result<()> {
     };
     let (mut inside, mut foreign, mut absent) = (0, 0, 0);
     for f in &report.files {
-        println!("{}{}", f.rel, if f.binary { "  (binary: reported only, never rewritten)" } else { "" });
+        println!("{}{}", escape_ctrl(&f.rel), if f.binary { "  (binary: reported only, never rewritten)" } else { "" });
         for r in &f.refs {
             let tag = match (&r.token, r.regular) {
                 (Some(t), true) => format!("[{t}]"),
                 (Some(t), false) => format!("[{t}, irregular: not rewritten]"),
                 (None, _) => "[foreign]".to_string(),
             };
-            println!("  {tag} {}", r.text);
+            println!("  {tag} {}", escape_ctrl(&r.text));
             if r.in_root() { inside += 1 } else { foreign += 1 }
             if let (Some(index), true) = (&index, r.in_root() && cfg!(windows) && !Path::new(&r.native).exists()) {
                 absent += 1;
@@ -130,13 +146,13 @@ fn command(dir: &Path, cmd: &str, rest: &[String]) -> p2pvc_vcs::Result<()> {
                 println!("clean");
             }
             for (tag, list) in [("A", &st.added), ("M", &st.modified), ("D", &st.deleted)] {
-                list.iter().for_each(|p| println!("{tag} {p}"));
+                list.iter().for_each(|p| println!("{tag} {}", escape_ctrl(p)));
             }
         }
-        ("commit", [flag, message]) if flag == "-m" => println!("[{}] {message}", short(&repo.commit(message, &author())?)),
+        ("commit", [flag, message]) if flag == "-m" => println!("[{}] {}", short(&repo.commit(message, &author())?), escape_ctrl(message)),
         ("log", []) => {
             for (id, c) in repo.log()? {
-                println!("commit {id}\nAuthor: {}\nDate:   {} UTC\n\n    {}\n", c.author, format_time(c.time), c.message);
+                println!("commit {id}\nAuthor: {}\nDate:   {} UTC\n\n    {}\n", escape_ctrl(&c.author), format_time(c.time), escape_ctrl(&c.message));
             }
         }
         ("checkout", [target]) => repo.checkout(target, false)?,
@@ -228,6 +244,7 @@ mod tests {
         assert_eq!(run(p, &["roots", "list"]), 0);
         assert_eq!(run(p, &["roots", "suggest"]), 0);
         assert_eq!(run(p, &["roots", "set", "LIB", "E:\\Biblioteka"]), 0);
+        assert!(p.join(".p2pvcroots.toml").is_file()); // the token is declared in the versioned file
         assert_eq!(run(p, &["roots", "set", "PROJECT", "E:\\x"]), 1);
         assert_eq!(run(p, &["roots", "set", "bad", "E:\\x"]), 1);
         assert_eq!(run(p, &["roots", "search", "E:\\Downloads"]), 0);
@@ -236,6 +253,14 @@ mod tests {
         assert_eq!(run(p, &["paths"]), 1);
         assert_eq!(run(p, &["commit", "-m", "mapped"]), 0);
         assert_eq!(run(p, &["status"]), 0);
+    }
+
+    #[test]
+    fn control_characters_are_escaped() {
+        assert_eq!(escape_ctrl("plain \u{e9}\u{4e2d}"), "plain \u{e9}\u{4e2d}");
+        assert_eq!(escape_ctrl("a\x1b[31mred\x07\x7f\u{85}\u{9b}b"), "a\\x1b[31mred\\x07\\x7f\\x85\\x9bb");
+        assert_eq!(escape_ctrl("l1\nl2\r\t"), "l1\\nl2\\r\\t");
+        assert!(!escape_ctrl("\x1b]0;title\x07").chars().any(char::is_control));
     }
 
     #[test]

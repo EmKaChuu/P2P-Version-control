@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+# Fixtures must stay byte-exact (mixed line endings, BOMs, UTF-16 are part of the tests).
+crates/**/tests/fixtures/** -text
