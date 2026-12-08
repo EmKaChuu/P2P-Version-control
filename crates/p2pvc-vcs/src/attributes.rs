@@ -1,7 +1,8 @@
-//! `.p2pvcattributes` parser (stub: parsed, not used by any operation yet).
+//! `.p2pvcattributes` parser.
 //!
 //! One rule per line: `<glob> <attr>...`, with gitignore-style globs and `#` comments.
-//! Attributes: `lockable`, `-lockable`, `text`, `binary`. Later rules override earlier ones.
+//! Attributes: `lockable`, `-lockable`, `text`, `binary`. Later rules override earlier ones. Without a `lockable`
+//! rule, files detected as binary (or marked `binary`) are lockable, see `locks.rs`.
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::path::Path;
@@ -32,6 +33,25 @@ impl Attributes {
             }
         }
         Attributes { rules }
+    }
+
+    /// An explicit `lockable` / `-lockable` setting for the path (last matching rule wins); `None` when no rule
+    /// says anything, in which case the default applies: files detected as binary are lockable.
+    pub fn lockable_setting(&self, rel_path: &str) -> Option<bool> {
+        let mut out = None;
+        for (glob, attrs) in &self.rules {
+            if !glob.matched(Path::new(rel_path), false).is_ignore() {
+                continue;
+            }
+            for a in attrs {
+                match a.as_str() {
+                    "lockable" => out = Some(true),
+                    "-lockable" => out = Some(false),
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     pub fn lookup(&self, rel_path: &str) -> FileAttrs {
@@ -66,5 +86,8 @@ mod tests {
         assert!(a.lookup("art/model.blend").lockable);
         assert!(!a.lookup("art/notes.txt").lockable);
         assert_eq!(a.lookup("src/main.rs"), FileAttrs::default());
+        assert_eq!(a.lockable_setting("art/notes.txt"), Some(false));
+        assert_eq!(a.lockable_setting("art/model.blend"), Some(true));
+        assert_eq!(a.lockable_setting("src/main.rs"), None);
     }
 }

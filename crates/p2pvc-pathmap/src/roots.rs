@@ -142,6 +142,7 @@ pub struct RootMap {
     /// `PROJECT` and every declared token that has a local path.
     resolved: BTreeMap<String, RootPath>,
     search: Vec<RootPath>,
+    warnings: Vec<String>,
 }
 
 /// Versioned token declarations.
@@ -192,11 +193,13 @@ impl RootMap {
         let mut decl: DeclFile = read_toml(&legacy_decl_path(repo))?;
         decl.roots.extend(read_toml::<DeclFile>(&decl_path(repo))?.roots);
         let local: LocalFile = read_toml(&local_path(repo))?;
-        let mut map = RootMap { declared: BTreeMap::new(), resolved: BTreeMap::new(), search: Vec::new() };
+        let mut map = RootMap { declared: BTreeMap::new(), resolved: BTreeMap::new(), search: Vec::new(), warnings: Vec::new() };
         map.resolved.insert(PROJECT.into(), project_root(repo)?);
         for (token, d) in decl.roots {
             if !is_valid_token(&token) {
-                return Err(Error::Config(format!("invalid token name in the roots declarations: {token}")));
+                // The declarations are versioned, so a peer controls them: one bad entry must not block the repository.
+                map.warnings.push(format!("ignored an invalid token name in the roots declarations: {token:?}"));
+                continue;
             }
             map.declared.insert(token, d.description);
         }
@@ -211,7 +214,7 @@ impl RootMap {
 
     /// In-memory map (tests, other front ends): `PROJECT` plus `(token, path)` pairs, all declared.
     pub fn from_parts(project: &str, pairs: &[(&str, &str)]) -> Result<RootMap> {
-        let mut map = RootMap { declared: BTreeMap::new(), resolved: BTreeMap::new(), search: Vec::new() };
+        let mut map = RootMap { declared: BTreeMap::new(), resolved: BTreeMap::new(), search: Vec::new(), warnings: Vec::new() };
         map.resolved.insert(PROJECT.into(), RootPath::parse(project)?);
         for (token, path) in pairs {
             if !is_valid_token(token) {
@@ -221,6 +224,12 @@ impl RootMap {
             map.resolved.insert((*token).into(), RootPath::parse(path)?);
         }
         Ok(map)
+    }
+
+    /// Problems found while loading that did not stop the load (invalid tokens in the versioned declarations were
+    /// skipped). They contain peer-controlled text: escape control characters before printing.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
     }
 
     /// The local path of a token that is mapped on this device.

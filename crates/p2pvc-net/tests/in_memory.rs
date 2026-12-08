@@ -174,7 +174,7 @@ async fn fetch_transfers_a_project_and_rewrites_paths_for_this_device() {
 async fn incremental_fetch_transfers_only_new_objects_and_divergence_is_reported() {
     let (ia, ib) = (identity(1), identity(2));
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (repo_a, first, _) = project(da.path(), &ia, &[&ib]);
+    let (repo_a, first, info) = project(da.path(), &ia, &[&ib]);
     let a = plain_side(&ia, allow_all(), Some(provider(&repo_a)), 1);
     let b = plain_side(&ib, allow_all(), None, 2);
     let (peer_a, _) = link(&b, &a).await;
@@ -182,6 +182,8 @@ async fn incremental_fetch_transfers_only_new_objects_and_divergence_is_reported
     let report = fetch(&repo_b, &[peer_a.clone()]).await.unwrap();
     update_branches(&repo_b, &report, false);
 
+    // The binary is lockable: A has to lock it before changing it.
+    p2pvc_net::locks::lock_path(&repo_a, &ia, &info.repo_id_bytes(), "assets/model.bin").unwrap();
     // A appends to the big binary and adds a small file.
     let old_chunks = blob_chunks(&repo_a, &first, "assets/model.bin");
     let mut model = random_bytes(6 * 1024 * 1024, 42);
@@ -281,6 +283,7 @@ fn fetch_one(commit_maker: impl FnOnce(&Repo, &Path)) -> (Vec<String>, usize) {
         let (ia, ib) = (identity(1), identity(2));
         let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let repo_a = Repo::init(da.path()).unwrap();
+        p2pvc_net::repoinfo::RepoInfo::create(&ia.id()).unwrap().save(da.path()).unwrap(); // the member list, as commit_signed makes it
         write(da.path(), "f.txt", b"content\n");
         commit_maker(&repo_a, da.path());
         let repo_a = Arc::new(repo_a);

@@ -61,6 +61,8 @@ pub struct Repo {
     pub(crate) root: PathBuf,
     pub(crate) meta: PathBuf,
     pub(crate) store: ChunkStore,
+    /// The identity this process acts as (see `set_identity`); decides which lockable files are writable.
+    pub(crate) me: std::sync::Mutex<Option<String>>,
 }
 
 impl Repo {
@@ -85,7 +87,7 @@ impl Repo {
             return Err(Error::msg(format!("not a repository: {}", root.display())));
         }
         let store = ChunkStore::open(&meta)?;
-        Ok(Repo { root, meta, store })
+        Ok(Repo { root, meta, store, me: std::sync::Mutex::new(None) })
     }
 
     /// Opens the repository containing `start`, searching parent folders.
@@ -159,7 +161,7 @@ impl Repo {
     }
 
     /// Builds and stores the tree objects for `files`; returns the root tree id.
-    fn write_tree(&self, files: &Files) -> Result<ChunkId> {
+    pub(crate) fn write_tree(&self, files: &Files) -> Result<ChunkId> {
         #[derive(Default)]
         struct Node {
             files: BTreeMap<String, FileMeta>,
@@ -215,25 +217,44 @@ impl Repo {
     pub fn commit_with(&self, message: &str, author: &str, signer: Option<&dyn Fn(&[u8]) -> String>) -> Result<ChunkId> {
         let scan = self.scan()?;
         let parent = self.head_commit()?;
+        let merge = self.merge_state()?;
+        let mut parents: Vec<ChunkId> = parent.into_iter().collect();
+        if let Some(m) = &merge {
+            let open: Vec<&str> = m.conflicts.iter().filter(|c| !c.resolved).map(|c| c.path.as_str()).collect();
+            if !open.is_empty() {
+                return Err(Error::msg(format!("unresolved merge conflicts: {} (p2pvc resolve <path> --ours|--theirs)", open.join(", "))));
+            }
+            if parent != Some(m.ours) {
+                return Err(Error::msg("HEAD moved during the merge; use merge --abort"));
+            }
+            parents.push(m.theirs);
+        } else if let Some(old) = parent.map(|p| self.commit_files(&p)).transpose()? {
+            // Lockable files can only be changed by the holder of their lock.
+            self.lock_policy()?.check_commit(self, &old, &scan.files, &author.to_ascii_lowercase())?;
+        }
         let tree = self.write_tree(&scan.files)?;
         let unchanged = match parent {
-            Some(p) => self.read_commit(&p)?.tree == tree,
+            Some(p) => merge.is_none() && self.read_commit(&p)?.tree == tree,
             None => scan.files.is_empty(),
         };
         if unchanged {
             return Err(Error::msg("nothing to commit"));
         }
+        let id = self.make_commit(tree, parents, message, author, signer)?;
+        self.clear_merge_state();
+        index::save(&self.meta, &scan.index)?;
+        Ok(id)
+    }
+
+    /// Stores a commit with the given parents and moves the current branch (or detached HEAD) to it.
+    pub(crate) fn make_commit(&self, tree: ChunkId, parents: Vec<ChunkId>, message: &str, author: &str, signer: Option<&dyn Fn(&[u8]) -> String>) -> Result<ChunkId> {
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let mut commit = Commit { tree, parents: parent.into_iter().collect(), author: author.into(), time, message: message.into(), sig: None };
+        let mut commit = Commit { tree, parents, author: author.into(), time, message: message.into(), sig: None };
         if let Some(sign) = signer {
             commit.sig = Some(sign(&commit.signing_payload()));
         }
         let id = self.put_obj(&commit)?;
-        match self.head()? {
-            Head::Branch(name) => self.set_branch(&name, &id)?,
-            Head::Detached(_) => self.write_head(&Head::Detached(id))?,
-        }
-        index::save(&self.meta, &scan.index)?;
+        self.move_head(&id)?;
         Ok(id)
     }
 

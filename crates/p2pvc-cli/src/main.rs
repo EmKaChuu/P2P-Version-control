@@ -1,6 +1,7 @@
 //! `p2pvc` command line (hand-written argument parsing).
 
 mod net_cmds;
+mod vc_cmds;
 
 use p2pvc_pathmap::{add_search_dir, scan_folder, set_local_root, suggest_roots, FileIndex, RootMap, Wanted};
 use p2pvc_vcs::{ChunkId, Repo};
@@ -10,9 +11,10 @@ const COMMANDS: &[&str] = &["init", "status", "commit", "log", "checkout", "bran
 
 fn usage() {
     println!(
-        "p2pvc {}\n\nUsage: p2pvc <command>\n\nCommands:\n  init\n  status\n  commit -m <message>\n  log\n  checkout [-f] <branch|commit>\n  branch [list | create <name> | switch [-f] <name>]\n  roots [list | suggest | set <TOKEN> <path> | search [<path>]]\n  paths scan [--missing]\n{}\n\nOptions: -V, --version  -h, --help",
+        "p2pvc {}\n\nUsage: p2pvc <command>\n\nCommands:\n  init\n  status\n  commit -m <message>\n  log\n  checkout [-f] <branch|commit>\n  branch [list | create <name> | switch [-f] <name>]\n  roots [list | suggest | set <TOKEN> <path> | search [<path>]]\n  paths scan [--missing]\n{}\n{}\n\nOptions: -V, --version  -h, --help",
         env!("CARGO_PKG_VERSION"),
-        net_cmds::USAGE
+        net_cmds::USAGE,
+        vc_cmds::USAGE
     );
 }
 
@@ -64,9 +66,14 @@ fn roots_cmd(repo: &Repo, rest: &[String]) -> p2pvc_vcs::Result<()> {
     match rest {
         [] => roots_cmd(repo, &["list".to_string()])?,
         [sub] if sub == "list" => {
-            for info in RootMap::load(root)?.list() {
-                let path = info.path.map_or_else(|| "(not mapped on this device)".to_string(), |p| p.to_native_string());
-                println!("{:<16} {path}{}", info.token, info.description.map(|d| format!("  # {d}")).unwrap_or_default());
+            let map = RootMap::load(root)?;
+            // Token names, descriptions and paths come from a versioned file, i.e. from peers: escape them.
+            for w in map.warnings() {
+                eprintln!("warning: {}", escape_ctrl(w));
+            }
+            for info in map.list() {
+                let path = info.path.map_or_else(|| "(not mapped on this device)".to_string(), |p| escape_ctrl(&p.to_native_string()));
+                println!("{:<16} {path}{}", escape_ctrl(&info.token), info.description.map(|d| format!("  # {}", escape_ctrl(&d))).unwrap_or_default());
             }
         }
         [sub] if sub == "suggest" => {
@@ -132,8 +139,11 @@ fn paths_cmd(repo: &Repo, rest: &[String]) -> p2pvc_vcs::Result<()> {
         println!("{} file(s) above the size limit were not scanned", report.skipped_large);
     }
     let map = mapper.roots();
+    for w in map.warnings() {
+        eprintln!("warning: {}", escape_ctrl(w));
+    }
     if !map.unmapped().is_empty() {
-        println!("warning: not mapped on this device: {} (use: p2pvc roots set <TOKEN> <path>)", map.unmapped().join(", "));
+        println!("warning: not mapped on this device: {} (use: p2pvc roots set <TOKEN> <path>)", escape_ctrl(&map.unmapped().join(", ")));
     }
     Ok(())
 }
@@ -145,10 +155,19 @@ fn command(dir: &Path, cmd: &str, rest: &[String]) -> p2pvc_vcs::Result<()> {
         return Ok(());
     }
     let repo = Repo::discover(dir)?;
+    if matches!(cmd, "checkout" | "branch") {
+        // Checkouts make lockable files read-only unless this identity holds their lock.
+        if let Ok(me) = p2pvc_net::identity::Identity::open_default() {
+            repo.set_identity(&me.id());
+        }
+    }
     match (cmd, rest) {
         ("status", []) => {
             let st = repo.status()?;
-            if st.is_clean() {
+            if repo.merge_in_progress() {
+                println!("merge in progress: resolve the conflicts (p2pvc resolve), then commit; or p2pvc merge --abort");
+                vc_cmds::print_conflicts(&repo)?;
+            } else if st.is_clean() {
                 println!("clean");
             }
             for (tag, list) in [("A", &st.added), ("M", &st.modified), ("D", &st.deleted)] {
@@ -340,6 +359,68 @@ mod tests {
         assert_eq!(escape_ctrl("a\x1b[31mred\x07\x7f\u{85}\u{9b}b"), "a\\x1b[31mred\\x07\\x7f\\x85\\x9bb");
         assert_eq!(escape_ctrl("l1\nl2\r\t"), "l1\\nl2\\r\\t");
         assert!(!escape_ctrl("\x1b]0;title\x07").chars().any(char::is_control));
+    }
+
+    #[test]
+    fn locks_merge_and_resolve_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let w = |name: &str, data: &[u8]| std::fs::write(p.join(name), data).unwrap();
+        assert_eq!(run(p, &["lock", "model.bin", "--offline"]), 1); // not a repository
+        assert_eq!(run(p, &["init"]), 0);
+        w("doc.txt", b"a\nb\nc\nd\ne\n");
+        w("model.bin", &[0, 1, 2, 0]);
+        assert_eq!(run(p, &["commit", "-m", "base"]), 0);
+        let repo = Repo::open(p).unwrap();
+
+        // locks: take, repeat (idempotent), list, release; the file is read-only whenever it is not held
+        assert_eq!(run(p, &["lock", "model.bin", "--offline"]), 0);
+        assert_eq!(run(p, &["lock", "model.bin", "--offline"]), 0);
+        assert_eq!(run(p, &["lock", "../outside.bin", "--offline"]), 1);
+        assert_eq!(run(p, &["locks"]), 0);
+        assert!(!repo.is_read_only("model.bin"));
+        assert_eq!(run(p, &["unlock", "model.bin", "--offline"]), 0);
+        assert!(repo.is_read_only("model.bin"));
+        assert_eq!(run(p, &["unlock", "model.bin", "--offline"]), 1, "not locked any more");
+        assert_eq!(run(p, &["lock", "model.bin", "--offline"]), 0);
+
+        // a clean text merge
+        assert_eq!(run(p, &["branch", "create", "side"]), 0);
+        w("doc.txt", b"A\nb\nc\nd\ne\n");
+        assert_eq!(run(p, &["commit", "-m", "ours"]), 0);
+        assert_eq!(run(p, &["checkout", "side"]), 0);
+        w("doc.txt", b"a\nb\nc\nd\nE\n");
+        assert_eq!(run(p, &["commit", "-m", "theirs"]), 0);
+        assert_eq!(run(p, &["checkout", "main"]), 0);
+        assert_eq!(run(p, &["merge", "side", "-m", "join"]), 0);
+        assert_eq!(std::fs::read(p.join("doc.txt")).unwrap(), b"A\nb\nc\nd\nE\n");
+        assert_eq!(repo.read_commit(&repo.head_commit().unwrap().unwrap()).unwrap().parents.len(), 2);
+        assert_eq!(run(p, &["merge", "side"]), 0, "already merged");
+        assert_eq!(run(p, &["merge", "--abort"]), 1, "nothing to abort");
+
+        // conflicting text and binary
+        assert_eq!(run(p, &["branch", "create", "side2"]), 0);
+        w("doc.txt", b"A\nb\nX\nd\nE\n");
+        w("model.bin", &[9, 0, 9]);
+        assert_eq!(run(p, &["commit", "-m", "main edits"]), 0);
+        assert_eq!(run(p, &["checkout", "side2"]), 0);
+        w("doc.txt", b"A\nb\nY\nd\nE\n");
+        w("model.bin", &[7, 0, 7]);
+        assert_eq!(run(p, &["commit", "-m", "side edits"]), 0);
+        assert_eq!(run(p, &["checkout", "main"]), 0);
+        assert_eq!(run(p, &["merge", "side2"]), 1, "conflicts stop the merge");
+        assert_eq!(run(p, &["status"]), 0);
+        assert_eq!(run(p, &["commit", "-m", "early"]), 1);
+        assert_eq!(run(p, &["resolve", "model.bin"]), 1, "a binary needs a side");
+        assert_eq!(run(p, &["resolve", "model.bin", "--ours", "--theirs"]), 1);
+        assert_eq!(run(p, &["resolve", "model.bin", "--theirs"]), 0);
+        assert_eq!(std::fs::read(p.join("model.bin")).unwrap(), [7, 0, 7]);
+        assert_eq!(run(p, &["resolve", "doc.txt"]), 1, "markers are still in the file");
+        w("doc.txt", b"A\nb\nXY\nd\nE\n");
+        assert_eq!(run(p, &["resolve", "doc.txt"]), 0);
+        assert_eq!(run(p, &["commit", "-m", "resolved"]), 0);
+        assert_eq!(repo.read_commit(&repo.head_commit().unwrap().unwrap()).unwrap().parents.len(), 2);
+        assert_eq!(run(p, &["resolve", "doc.txt", "--ours"]), 1, "no merge in progress");
     }
 
     #[test]

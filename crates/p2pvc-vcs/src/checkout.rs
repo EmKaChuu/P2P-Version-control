@@ -112,6 +112,7 @@ impl Repo {
             }
             drop(file);
             set_exec(&tmp, meta.exec)?;
+            crate::locks::make_writable(&dest); // Windows cannot replace a read-only file
             fs::rename(&tmp, &dest)?;
             Ok(())
         })();
@@ -125,6 +126,7 @@ impl Repo {
     pub(crate) fn remove_tracked(&self, rel: &str) -> Result<()> {
         ensure_no_links(&self.root, rel)?;
         let path = self.root.join(rel);
+        crate::locks::make_writable(&path);
         if fs::remove_file(&path).is_ok() {
             let mut dir = path.parent();
             while let Some(d) = dir.filter(|d| *d != self.root) {
@@ -151,7 +153,11 @@ impl Repo {
     /// Refuses when there are uncommitted changes unless `force` (which discards them).
     pub fn checkout(&self, target: &str, force: bool) -> Result<()> {
         let (branch, commit) = self.resolve(target)?;
+        if self.merge_in_progress() && !force {
+            return Err(Error::msg("a merge is in progress: commit it, or p2pvc merge --abort (force discards it)"));
+        }
         self.materialize(&commit, force, false)?;
+        self.clear_merge_state();
         self.write_head(&match branch {
             Some(name) => Head::Branch(name),
             None => Head::Detached(commit),
@@ -163,10 +169,16 @@ impl Repo {
     /// untracked file whose content differs from the commit's counts as a conflict (an existing project folder
     /// joining a repository); `force` overwrites those.
     pub(crate) fn materialize(&self, commit: &ChunkId, force: bool, adopt: bool) -> Result<()> {
+        let wanted = self.commit_files(commit)?;
+        self.materialize_files(&wanted, force, adopt)
+    }
+
+    /// [`materialize`](Self::materialize) for an explicit file set (a merge result that is not a commit yet).
+    pub(crate) fn materialize_files(&self, wanted: &crate::scan::Files, force: bool, adopt: bool) -> Result<()> {
         let mapper = self.mapper()?;
         let scan = self.scan()?;
         let current = self.head_files()?;
-        let wanted = self.commit_files(commit)?;
+        let policy = self.lock_policy()?;
         if adopt {
             if !force {
                 let conflicts: Vec<&String> = wanted
@@ -198,15 +210,17 @@ impl Repo {
         if let Some(meta) = wanted.get(p2pvc_pathmap::DECL_FILE) {
             if scan.files.get(p2pvc_pathmap::DECL_FILE).map(|f| f.blob) != Some(meta.blob) {
                 self.restore_file(&mapper, p2pvc_pathmap::DECL_FILE, meta)?;
+                policy.apply(self, p2pvc_pathmap::DECL_FILE, &meta.blob);
                 index.remove(p2pvc_pathmap::DECL_FILE);
                 mapper = self.mapper()?;
             }
         }
-        for (path, meta) in &wanted {
+        for (path, meta) in wanted {
             if path == p2pvc_pathmap::DECL_FILE || scan.files.get(path).is_some_and(|f| f.blob == meta.blob) {
                 continue;
             }
             self.restore_file(&mapper, path, meta)?;
+            policy.apply(self, path, &meta.blob);
             index.remove(path); // freshly written: its mtime is "racy", so rescan next time
         }
         index::save(&self.meta, &index)

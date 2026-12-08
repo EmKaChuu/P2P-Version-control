@@ -8,15 +8,17 @@ use p2pvc_net::node::{swarm_config, Node, RepoHandle};
 use p2pvc_net::policy::{RepoPolicy, RepoProvider};
 use p2pvc_net::repoinfo::{RepoInfo, Role};
 use p2pvc_net::session::Provider;
-use p2pvc_net::sync::{clone_repo, fetch, update_branches, CloneOptions, FetchReport, Update};
+use p2pvc_net::sync::{clone_repo, fetch, merge_diverged, update_branches, CloneOptions, FetchReport, MergeUpdate, Update};
 use p2pvc_net::util::{is_id, unhex32};
 use p2pvc_net::{Error, Result};
-use p2pvc_vcs::{Advance, ChunkId, Repo};
+use p2pvc_vcs::{Advance, ChunkId, MergeOutcome, Repo};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const NET_COMMANDS: &[&str] = &["id", "friends", "members", "invite", "clone", "fetch", "pull", "serve"];
+pub const NET_COMMANDS: &[&str] = &["id", "friends", "members", "invite", "clone", "fetch", "pull", "serve", "lock", "unlock", "locks", "merge", "resolve"];
+
+use crate::escape_ctrl;
 
 pub const USAGE: &str = "  id\n  friends [list | add <code|id> [--name <name>] | code | remove <id> | verify <id>]\n  members [list | add <code|id> [--role owner|write|read] | remove <id>]\n  invite\n  clone <invite|repo-id> <folder> [--force] [--root TOKEN=path]... [--timeout <s>]\n  fetch [--timeout <s>] [--peers <n>]\n  pull [--force] [--timeout <s>] [--peers <n>]\n  serve [--follow]";
 
@@ -99,6 +101,7 @@ pub fn run(dir: &Path, cmd: &str, rest: &[String]) -> Result<()> {
             println!("(the invitee needs your friend code too: p2pvc friends code; you must add them with: p2pvc members add <their id>)");
             Ok(())
         }
+        "lock" | "unlock" | "locks" | "merge" | "resolve" => crate::vc_cmds::run(dir, &home, cmd, rest),
         "clone" => clone_cmd(&home, rest),
         "fetch" | "pull" | "serve" => sync_cmd(dir, &home, cmd, rest),
         _ => Err(Error::msg(format!("unknown command: {cmd}"))),
@@ -117,7 +120,7 @@ fn friends_cmd(home: &Path, rest: &[String]) -> Result<()> {
                 println!("no friends yet (add one with: p2pvc friends add <code>)");
             }
             for f in list {
-                println!("{:<20} {}  {}  {}", f.name, fingerprint(&f.id), if f.verified { "verified" } else { "unverified" }, f.id);
+                println!("{:<20} {}  {}  {}", escape_ctrl(&f.name), fingerprint(&f.id), if f.verified { "verified" } else { "unverified" }, escape_ctrl(&f.id));
             }
             Ok(())
         }
@@ -140,7 +143,7 @@ fn friends_cmd(home: &Path, rest: &[String]) -> Result<()> {
             if verified {
                 friends.set_verified(&id, true)?;
             }
-            println!("added {} ({})", f.name, fingerprint(&f.id));
+            println!("added {} ({})", escape_ctrl(&f.name), fingerprint(&f.id));
             if !verified {
                 println!("compare the fingerprint with your friend, then: p2pvc friends verify {}", &f.id[..16]);
             }
@@ -174,7 +177,7 @@ fn members_cmd(dir: &Path, home: &Path, rest: &[String]) -> Result<()> {
             let friends = Friends::open(home);
             for m in &info.members {
                 let who = friends.list()?.into_iter().find(|f| f.id == m.id).map(|f| f.name).unwrap_or_else(|| if m.id == me.id() { "(you)".into() } else { "-".into() });
-                println!("{:<6} {:<20} {}", m.role.as_str(), who, m.id);
+                println!("{:<6} {:<20} {}", m.role.as_str(), escape_ctrl(&who), escape_ctrl(&m.id));
             }
             Ok(())
         }
@@ -245,7 +248,23 @@ fn print_fetch(report: &FetchReport) {
     let s = report.stats;
     println!("received {} commit(s), {} tree(s), {} blob(s), {} chunk(s), {} byte(s)", s.commits, s.trees, s.blobs, s.chunks, s.bytes);
     for e in &report.errors {
-        eprintln!("warning: {e}");
+        eprintln!("warning: {}", escape_ctrl(e));
+    }
+}
+
+fn print_merges(repo: &Repo, merges: &[MergeUpdate]) {
+    for m in merges {
+        let what = match &m.outcome {
+            Ok(MergeOutcome::Merged { commit }) => format!("merged {}/{} automatically: [{}]", m.peer, escape_ctrl(&m.branch), &commit.to_hex()[..12]),
+            Ok(MergeOutcome::FastForward) => "fast-forwarded".to_string(),
+            Ok(MergeOutcome::UpToDate) => "up to date".to_string(),
+            Ok(MergeOutcome::Conflicts { paths }) => format!("merge stopped, {} file(s) in conflict (p2pvc resolve <path> --ours|--theirs, then p2pvc commit)", paths.len()),
+            Err(why) => format!("not merged: {}", escape_ctrl(why)),
+        };
+        println!("  {}: {what}", escape_ctrl(&m.branch));
+        if matches!(m.outcome, Ok(MergeOutcome::Conflicts { .. })) {
+            let _ = crate::vc_cmds::print_conflicts(repo);
+        }
     }
 }
 
@@ -255,10 +274,10 @@ fn print_updates(updates: &[Update]) {
             Ok(Advance::Created) => "created".to_string(),
             Ok(Advance::FastForward) => "fast-forwarded".to_string(),
             Ok(Advance::UpToDate) => "up to date".to_string(),
-            Ok(Advance::Diverged { local }) => format!("DIVERGED from {} (local {}); nothing was merged", u.peer, &local.to_hex()[..12]),
-            Err(why) => format!("not updated: {why}"),
+            Ok(Advance::Diverged { local }) => format!("DIVERGED from {} (local {}); nothing was merged (p2pvc pull merges the checked-out branch, or p2pvc merge {}/{})", u.peer, &local.to_hex()[..12], u.peer, escape_ctrl(&u.branch)),
+            Err(why) => format!("not updated: {}", escape_ctrl(why)),
         };
-        println!("  {}: {what}", u.branch);
+        println!("  {}: {what}", escape_ctrl(&u.branch));
     }
 }
 
@@ -288,6 +307,7 @@ fn sync_cmd(dir: &Path, home: &Path, cmd: &str, rest: &[String]) -> Result<()> {
     let repo = Arc::new(Repo::discover(dir)?);
     let info = RepoInfo::load(repo.root())?.ok_or_else(|| Error::msg("this repository has no .p2pvcrepo.toml yet: commit once (p2pvc commit) or run p2pvc invite"))?;
     let me = Arc::new(Identity::open_default()?);
+    repo.set_identity(&me.id());
     let policy = RepoPolicy { root: Some(repo.root().to_path_buf()), home: home.to_path_buf(), own_id: me.id(), pinned: Vec::new() };
     let provider: Arc<dyn Provider> = Arc::new(RepoProvider { repo: repo.clone() });
     let rt = runtime()?;
@@ -296,7 +316,7 @@ fn sync_cmd(dir: &Path, home: &Path, cmd: &str, rest: &[String]) -> Result<()> {
         let handle = node.join(info.repo_id_bytes(), Arc::new(policy), Some(provider)).await?;
         let result = match cmd {
             "serve" => serve(&repo, &handle, &me, follow).await,
-            _ => one_shot(&repo, &handle, cmd == "pull", force, timeout, want_peers).await,
+            _ => one_shot(&repo, &handle, &me, cmd == "pull", force, timeout, want_peers).await,
         };
         node.leave(&handle).await;
         node.shutdown().await;
@@ -304,7 +324,7 @@ fn sync_cmd(dir: &Path, home: &Path, cmd: &str, rest: &[String]) -> Result<()> {
     })
 }
 
-async fn one_shot(repo: &Arc<Repo>, handle: &RepoHandle, pull: bool, force: bool, timeout: Duration, want_peers: usize) -> Result<()> {
+async fn one_shot(repo: &Arc<Repo>, handle: &RepoHandle, me: &Identity, pull: bool, force: bool, timeout: Duration, want_peers: usize) -> Result<()> {
     let peers = handle.peers.wait_peers(want_peers, timeout).await;
     if peers.is_empty() {
         return Err(Error::msg(format!("no trusted peer connected within {} s", timeout.as_secs())));
@@ -312,10 +332,13 @@ async fn one_shot(repo: &Arc<Repo>, handle: &RepoHandle, pull: bool, force: bool
     let report = fetch(repo, &peers).await?;
     print_fetch(&report);
     for b in &report.remote {
-        println!("  {}/{}: {} [{}]", b.peer, b.branch, &b.tip.to_hex()[..12], relation(repo, &b.branch, &b.tip));
+        println!("  {}/{}: {} [{}]", b.peer, escape_ctrl(&b.branch), &b.tip.to_hex()[..12], relation(repo, &b.branch, &b.tip));
     }
     if pull {
-        print_updates(&update_branches(repo, &report, force));
+        let updates = update_branches(repo, &report, force);
+        print_updates(&updates);
+        // Diverged work on the checked-out branch is merged automatically when that is conflict-free.
+        print_merges(repo, &merge_diverged(repo, me, &updates));
     }
     if !report.errors.is_empty() {
         return Err(Error::msg(format!("{} problem(s) while fetching", report.errors.len())));
@@ -330,7 +353,7 @@ async fn serve(repo: &Arc<Repo>, handle: &RepoHandle, me: &Identity, follow: boo
         let peers = handle.peers.peers();
         for p in &peers {
             if !known.contains(&p.id) {
-                println!("peer connected: {}", short_id(&p.id));
+                println!("peer connected: {}", escape_ctrl(&short_id(&p.id)));
             }
         }
         for gone in known.iter().filter(|k| !peers.iter().any(|p| &p.id == *k)) {

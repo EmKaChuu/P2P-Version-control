@@ -399,3 +399,21 @@ fn legacy_declarations_are_still_read_and_migrated() {
     assert!(text.contains("OLD") && text.contains("NEW"), "{text}");
     assert!(fs::read_to_string(repo.join(".p2pvc").join("local").join("roots.toml")).unwrap().contains("E:"));
 }
+
+#[test]
+fn invalid_tokens_in_the_versioned_declarations_are_skipped_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    // a peer committed one bad token (lower case, a path trick, an escape sequence) next to good ones
+    fs::write(repo.join(DECL_FILE), "[roots.GOOD]\ndescription = \"fine\"\n[roots.bad]\n[\"roots\".\"A/../B\"]\n[roots.\"\\u001b[31mRED\"]\n[roots.ALSO_OK]\n").unwrap();
+    let m = RootMap::load(repo).expect("one bad token must not block the repository");
+    assert_eq!(m.unmapped(), vec!["ALSO_OK", "GOOD"]);
+    assert_eq!(m.warnings().len(), 3, "{:?}", m.warnings());
+    assert!(m.warnings().iter().all(|w| w.contains("invalid token")));
+    assert!(m.warnings().iter().any(|w| w.contains("bad")));
+    // the warning shows the token escaped (Debug), never the raw escape character
+    assert!(m.warnings().iter().all(|w| !w.contains('\u{1b}')), "{:?}", m.warnings());
+    // a clean file has no warnings
+    fs::write(repo.join(DECL_FILE), "[roots.GOOD]\n").unwrap();
+    assert!(RootMap::load(repo).unwrap().warnings().is_empty());
+}

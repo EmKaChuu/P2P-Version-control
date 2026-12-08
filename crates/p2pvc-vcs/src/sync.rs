@@ -126,6 +126,18 @@ impl Repo {
         Ok(write_atomic(&path, b"")?)
     }
 
+    /// Whether the commit passed the author/role checks of the network layer (kept apart from "complete": a commit can
+    /// be downloaded without being accepted).
+    pub fn is_verified(&self, commit: &ChunkId) -> bool {
+        self.meta.join("verified").join(commit.to_hex()).is_file()
+    }
+
+    pub fn mark_verified(&self, commit: &ChunkId) -> Result<()> {
+        let path = self.meta.join("verified").join(commit.to_hex());
+        fs::create_dir_all(path.parent().expect("marker has a parent"))?;
+        Ok(write_atomic(&path, b"")?)
+    }
+
     fn remote_dir(&self, peer: &str) -> Result<PathBuf> {
         if !valid_peer(peer) {
             return Err(Error::msg(format!("invalid remote name: {peer}")));

@@ -3,7 +3,8 @@
 //! want) while the same connection answers the peer's requests from the repository's [`Provider`] (server side).
 
 use crate::identity::{verify, Identity};
-use crate::proto::{self, Msg, SignedRef, MAX_PROBE, MAX_REFS, MAX_WANT, PROTOCOL, PROTOCOL_VERSION};
+use crate::proto::{self, LockEvent, Msg, SignedRef, Unlock, MAX_LOCK_LIST, MAX_PROBE, MAX_REFS, MAX_WANT, PROTOCOL, PROTOCOL_VERSION};
+use p2pvc_vcs::LockRecord;
 use crate::util::{hex, unhex32};
 use crate::{Error, Result};
 use p2pvc_chunkstore::{ChunkId, MAX_OBJECT_SIZE};
@@ -36,6 +37,12 @@ pub trait Provider: Send + Sync {
     fn has(&self, id: &ChunkId) -> bool;
     /// The object's bytes, `None` when missing or unreadable.
     fn get(&self, id: &ChunkId) -> Option<Vec<u8>>;
+    /// The lock table sent to every new peer (default: none).
+    fn lock_list(&self) -> Vec<LockRecord> {
+        Vec::new()
+    }
+    /// Lock traffic from the verified peer `from`; the implementation checks signatures and roles (default: ignored).
+    fn on_lock_event(&self, _repo_id: &[u8; 32], _from: &str, _event: LockEvent) {}
 }
 
 /// A repository this node takes part in.
@@ -137,6 +144,16 @@ impl RemotePeer {
         self.send(Msg::GetRefs)?;
         let refs = await_reply(rx).await?;
         verify_refs(&self.id, &self.repo_id, &refs)
+    }
+
+    /// Tells the peer that a lock was taken (the record is signed by its owner).
+    pub fn send_lock(&self, lock: &LockRecord) -> Result<()> {
+        self.send(Msg::Lock { lock: lock.clone() })
+    }
+
+    /// Tells the peer that a lock was released or broken.
+    pub fn send_unlock(&self, unlock: &Unlock) -> Result<()> {
+        self.send(Msg::Unlock { unlock: unlock.clone() })
     }
 
     /// Which of `ids` the peer has.
@@ -285,7 +302,8 @@ pub async fn establish(mux: Mux, info: ConnInfo, identity: Arc<Identity>, hub: A
     let pending = Arc::new(Mutex::new(Pending::default()));
     let closed = Arc::new(AtomicBool::new(false));
     let peer = Arc::new(RemotePeer { id: peer_id, repo_id: ctx.repo_id, out: out.clone(), pending: pending.clone(), next_rid: AtomicU32::new(1), closed: closed.clone() });
-    tokio::spawn(run(chan, mux, out_rx, out, pending, closed, ctx.clone(), identity));
+    let id = peer.id.clone();
+    tokio::spawn(run(chan, mux, out_rx, out, pending, closed, ctx.clone(), identity, id));
     (ctx.on_peer)(peer.clone());
     Ok(peer)
 }
@@ -300,13 +318,23 @@ async fn run(
     closed: Arc<AtomicBool>,
     ctx: Arc<RepoCtx>,
     identity: Arc<Identity>,
+    peer_id: String,
 ) {
+    // Every new peer learns our locks right away.
+    if let Some(provider) = ctx.provider.clone() {
+        let out = out.clone();
+        tokio::task::spawn_blocking(move || {
+            for chunk in provider.lock_list().chunks(MAX_LOCK_LIST) {
+                let _ = out.send(Out::Msg(Msg::LockList { locks: chunk.to_vec() }));
+            }
+        });
+    }
     loop {
         tokio::select! {
             event = chan.recv() => match event {
                 Some(ChannelEvent::Message { message_type: 0, data }) => {
                     let Ok(msg) = proto::decode(&data) else { break };
-                    if !handle(msg, &pending, &out, &ctx, &identity) {
+                    if !handle(msg, &pending, &out, &ctx, &identity, &peer_id) {
                         break;
                     }
                 }
@@ -330,8 +358,22 @@ async fn run(
 }
 
 /// Handles one incoming message; `false` ends the connection (protocol violation).
-fn handle(msg: Msg, pending: &Arc<Mutex<Pending>>, out: &mpsc::UnboundedSender<Out>, ctx: &Arc<RepoCtx>, identity: &Arc<Identity>) -> bool {
+fn handle(msg: Msg, pending: &Arc<Mutex<Pending>>, out: &mpsc::UnboundedSender<Out>, ctx: &Arc<RepoCtx>, identity: &Arc<Identity>, peer_id: &str) -> bool {
+    let lock_event = |event: LockEvent| {
+        if let Some(provider) = ctx.provider.clone() {
+            let (repo_id, from) = (ctx.repo_id, peer_id.to_string());
+            tokio::task::spawn_blocking(move || provider.on_lock_event(&repo_id, &from, event));
+        }
+    };
     match msg {
+        Msg::Lock { lock } => lock_event(LockEvent::Lock(lock)),
+        Msg::Unlock { unlock } => lock_event(LockEvent::Unlock(unlock)),
+        Msg::LockList { locks } => {
+            if locks.len() > MAX_LOCK_LIST {
+                return false;
+            }
+            lock_event(LockEvent::List(locks));
+        }
         Msg::GetRefs => {
             let refs = ctx.provider.as_ref().map(|p| p.refs()).unwrap_or_default();
             let signed = refs

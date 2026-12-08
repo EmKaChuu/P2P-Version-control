@@ -6,10 +6,11 @@ use crate::identity::{short_id, Identity};
 use crate::node::{Node, PeerSet};
 use crate::policy::RepoPolicy;
 use crate::repoinfo::{RepoInfo, REPO_FILE};
+use crate::roles::{can_commit, verify_history};
 use crate::session::RemotePeer;
 use crate::{Error, Result};
 use p2pvc_chunkstore::ChunkId;
-use p2pvc_vcs::{Advance, Repo};
+use p2pvc_vcs::{Advance, MergeOutcome, Repo};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +18,12 @@ use std::time::Duration;
 
 /// Commits the working tree, signed by `identity` (the commit's author is the public id). The repository gets
 /// its `.p2pvcrepo.toml` first when it has none, so the identity travels with the first commit.
+///
+/// Refuses (clearly) when the identity is a read-only member or not a member, when a non-owner changed the member
+/// list, and (in the repository layer) when the commit touches lockable files the identity has not locked.
 pub fn commit_signed(repo: &Repo, identity: &Identity, message: &str) -> Result<ChunkId> {
+    repo.set_identity(&identity.id());
+    can_commit(repo, &identity.id())?;
     if RepoInfo::load(repo.root())?.is_none() {
         // The identity file must not turn an empty change into a commit.
         if repo.status()?.is_clean() {
@@ -27,7 +33,57 @@ pub fn commit_signed(repo: &Repo, identity: &Identity, message: &str) -> Result<
     }
     let author = identity.id();
     let sign = |payload: &[u8]| identity.sign(payload);
-    Ok(repo.commit_with(message, &author, Some(&sign))?)
+    let id = repo.commit_with(message, &author, Some(&sign))?;
+    repo.mark_verified(&id)?; // we just checked our own role
+    Ok(id)
+}
+
+/// Merges `theirs` into the current branch (see `Repo::merge`), signed by `identity`. A real merge commit is only
+/// made by members with write access; a fast-forward needs no role.
+pub fn merge_signed(repo: &Repo, identity: &Identity, theirs: &ChunkId, message: &str) -> Result<MergeOutcome> {
+    repo.set_identity(&identity.id());
+    if let Some(ours) = repo.head_commit()? {
+        if !repo.is_ancestor(&ours, theirs)? && !repo.is_ancestor(theirs, &ours)? {
+            can_commit(repo, &identity.id())?;
+        }
+    }
+    let author = identity.id();
+    let sign = |payload: &[u8]| identity.sign(payload);
+    let out = repo.merge(theirs, message, &author, Some(&sign))?;
+    if let MergeOutcome::Merged { commit } = &out {
+        repo.mark_verified(commit)?;
+    }
+    Ok(out)
+}
+
+/// What became of a diverged branch after [`merge_diverged`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeUpdate {
+    pub branch: String,
+    pub peer: String,
+    pub outcome: std::result::Result<MergeOutcome, String>,
+}
+
+/// Merges the diverged remote tips of the checked-out branch automatically: a clean merge becomes a merge commit,
+/// conflicts leave a merge in progress (`p2pvc resolve`). Diverged branches that are not checked out are left alone.
+pub fn merge_diverged(repo: &Repo, identity: &Identity, updates: &[Update]) -> Vec<MergeUpdate> {
+    let mut out = Vec::new();
+    let current = match repo.head() {
+        Ok(p2pvc_vcs::Head::Branch(name)) => name,
+        _ => return out,
+    };
+    for u in updates.iter().filter(|u| u.branch == current && matches!(u.outcome, Ok(Advance::Diverged { .. }))) {
+        let outcome = (|| -> Result<MergeOutcome> {
+            let tip = repo.remote_ref(&u.peer, &u.branch)?.ok_or_else(|| Error::msg("the fetched tip is gone"))?;
+            merge_signed(repo, identity, &tip, &format!("Merge {}/{} into {}", u.peer, u.branch, u.branch))
+        })();
+        let stop = matches!(outcome, Ok(MergeOutcome::Conflicts { .. }) | Err(_));
+        out.push(MergeUpdate { branch: u.branch.clone(), peer: u.peer.clone(), outcome: outcome.map_err(|e| e.to_string()) });
+        if stop {
+            break; // a merge in progress must be finished before the next one
+        }
+    }
+    out
 }
 
 /// One branch tip a peer advertised, now fetched.
@@ -67,8 +123,23 @@ pub async fn fetch(repo: &Arc<Repo>, peers: &[Arc<RemotePeer>]) -> Result<FetchR
     let tips: BTreeSet<ChunkId> = advertised.iter().map(|b| b.tip).collect();
     let mut failed: std::collections::HashMap<ChunkId, String> = std::collections::HashMap::new();
     for tip in tips {
-        if let Err(e) = fetcher.fetch_closure(&tip).await {
-            failed.insert(tip, e.to_string());
+        match fetcher.fetch_closure(&tip).await {
+            Err(e) => {
+                failed.insert(tip, e.to_string());
+            }
+            Ok(()) => {
+                // A ref is only as valid as its commits: author roles come from the member list in the history.
+                let r = repo.clone();
+                match tokio::task::spawn_blocking(move || verify_history(&r, &tip)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(why)) => {
+                        failed.insert(tip, why);
+                    }
+                    Err(e) => {
+                        failed.insert(tip, format!("verification failed: {e}"));
+                    }
+                }
+            }
         }
     }
     for b in advertised {

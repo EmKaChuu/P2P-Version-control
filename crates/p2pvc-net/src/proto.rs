@@ -14,6 +14,7 @@
 //! Both sides may send every request.
 
 use p2pvc_chunkstore::ChunkId;
+use p2pvc_vcs::LockRecord;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -27,14 +28,50 @@ pub const MAX_PROBE: usize = 8192;
 /// Most refs in one `Refs`.
 pub const MAX_REFS: usize = 4096;
 
+/// A branch tip as advertised by a peer. The signature only proves WHICH PEER advertised the ref (it binds the
+/// announcement to the connection's verified identity, so it cannot be forged by a third party). It does not say
+/// that the ref is valid and it need not come from the commit's author: a seed that merely relays history
+/// advertises tips it did not write. A ref is valid exactly when the commit it names is signed by its author and
+/// the author had the write role (see `roles`), which the fetcher checks for the whole new history.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedRef {
     pub branch: String,
     pub commit: ChunkId,
-    /// Hex public key of the signer (the peer that serves the ref).
+    /// Hex public key of the advertising peer.
     pub signer: String,
     /// Hex signature over [`ref_payload`].
     pub sig: String,
+}
+
+/// A lock release. Signed by `by`, who is either the holder (`owner`) or, to break a lock, an owner of the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unlock {
+    pub path: String,
+    /// The holder of the lock being released.
+    pub owner: String,
+    pub by: String,
+    pub time: u64,
+    pub sig: String,
+}
+
+/// Lock traffic handed to the repository (see `locks`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum LockEvent {
+    Lock(LockRecord),
+    Unlock(Unlock),
+    /// The sender's complete lock table (sent right after the handshake).
+    List(Vec<LockRecord>),
+}
+
+/// Most records in one `LockList` message.
+pub const MAX_LOCK_LIST: usize = 1000;
+
+pub fn lock_payload(repo_id: &[u8; 32], path: &str, owner: &str, time: u64) -> Vec<u8> {
+    [&b"p2pvc/lock/v1\0"[..], repo_id, path.as_bytes(), &[0], owner.as_bytes(), &[0], &time.to_be_bytes()].concat()
+}
+
+pub fn unlock_payload(repo_id: &[u8; 32], path: &str, owner: &str, by: &str, time: u64) -> Vec<u8> {
+    [&b"p2pvc/unlock/v1\0"[..], repo_id, path.as_bytes(), &[0], owner.as_bytes(), &[0], by.as_bytes(), &[0], &time.to_be_bytes()].concat()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +85,11 @@ pub enum Msg {
     Want { ids: Vec<ChunkId> },
     Obj { id: ChunkId, #[serde(with = "bytes")] data: Vec<u8> },
     Missing { ids: Vec<ChunkId> },
+    /// A lock was taken (signed by its owner, so any peer may relay it).
+    Lock { lock: LockRecord },
+    Unlock { unlock: Unlock },
+    /// The sender's whole lock table, at most [`MAX_LOCK_LIST`] records per message.
+    LockList { locks: Vec<LockRecord> },
 }
 
 pub fn encode(msg: &Msg) -> Vec<u8> {
@@ -127,6 +169,9 @@ mod tests {
             Msg::Want { ids: vec![id] },
             Msg::Obj { id, data: vec![0, 1, 2, 255] },
             Msg::Missing { ids: vec![] },
+            Msg::Lock { lock: LockRecord { path: "a.bin".into(), owner: "o".into(), time: 7, sig: "s".into() } },
+            Msg::Unlock { unlock: Unlock { path: "a.bin".into(), owner: "o".into(), by: "b".into(), time: 9, sig: "s".into() } },
+            Msg::LockList { locks: vec![LockRecord { path: "x".into(), owner: "o".into(), time: 1, sig: "s".into() }] },
         ];
         for m in msgs {
             assert_eq!(decode(&encode(&m)).unwrap(), m);

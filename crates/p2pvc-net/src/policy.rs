@@ -66,6 +66,18 @@ impl Provider for RepoProvider {
     fn get(&self, id: &ChunkId) -> Option<Vec<u8>> {
         self.repo.read_object(id).ok()
     }
+
+    fn lock_list(&self) -> Vec<p2pvc_vcs::LockRecord> {
+        self.repo.locks().unwrap_or_default()
+    }
+
+    fn on_lock_event(&self, repo_id: &[u8; 32], _from: &str, event: crate::proto::LockEvent) {
+        for why in crate::locks::apply(&self.repo, repo_id, &event) {
+            if std::env::var_os("P2PVC_DEBUG").is_some() {
+                eprintln!("lock refused: {why}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

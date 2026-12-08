@@ -1,3 +1,4 @@
 target/
 node_modules/
 dist/
+crates/p2pvc-app/gen/
