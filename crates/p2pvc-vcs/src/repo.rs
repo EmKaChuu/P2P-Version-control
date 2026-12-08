@@ -1,0 +1,230 @@
+﻿use crate::objects::{decode, encode, Commit, Kind, Tree, TreeEntry};
+use crate::refs::Head;
+use crate::scan::{FileMeta, Files};
+use crate::{index, Error, Result};
+use p2pvc_chunkstore::{ChunkId, ChunkStore};
+use p2pvc_shared::rel_path::{sanitize_rel_path, MAX_DEPTH};
+use serde::{de::DeserializeOwned, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const META_DIR: &str = ".p2pvc";
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Writes a small metadata file via a dot-prefixed temp file and a rename.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_file_name(format!(".tmp-{}-{}", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed)));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })
+}
+
+/// Changes of the working tree relative to HEAD.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+}
+
+impl Status {
+    pub fn is_clean(&self) -> bool {
+        self.added.is_empty() && self.modified.is_empty() && self.deleted.is_empty()
+    }
+}
+
+/// Compares tracked files (`old`) with the working tree (`new`); file modes are ignored.
+pub(crate) fn diff(old: &Files, new: &Files) -> Status {
+    let mut st = Status::default();
+    for (path, meta) in new {
+        match old.get(path) {
+            None => st.added.push(path.clone()),
+            Some(o) if o.blob != meta.blob => st.modified.push(path.clone()),
+            Some(_) => {}
+        }
+    }
+    st.deleted = old.keys().filter(|p| !new.contains_key(*p)).cloned().collect();
+    st
+}
+
+pub struct Repo {
+    pub(crate) root: PathBuf,
+    pub(crate) meta: PathBuf,
+    pub(crate) store: ChunkStore,
+}
+
+impl Repo {
+    /// Creates `.p2pvc` in `root` with an empty `main` branch.
+    pub fn init(root: impl AsRef<Path>) -> Result<Repo> {
+        let root = root.as_ref().to_path_buf();
+        let meta = root.join(META_DIR);
+        if meta.exists() {
+            return Err(Error::msg(format!("already a repository: {}", root.display())));
+        }
+        fs::create_dir_all(meta.join("refs").join("heads"))?;
+        let repo = Repo::open(&root)?;
+        repo.write_head(&Head::Branch("main".into()))?;
+        Ok(repo)
+    }
+
+    /// Opens the repository whose root is exactly `root`.
+    pub fn open(root: impl AsRef<Path>) -> Result<Repo> {
+        let root = root.as_ref().to_path_buf();
+        let meta = root.join(META_DIR);
+        if !meta.join("HEAD").is_file() && !meta.join("refs").is_dir() {
+            return Err(Error::msg(format!("not a repository: {}", root.display())));
+        }
+        let store = ChunkStore::open(&meta)?;
+        Ok(Repo { root, meta, store })
+    }
+
+    /// Opens the repository containing `start`, searching parent folders.
+    pub fn discover(start: impl AsRef<Path>) -> Result<Repo> {
+        let start = start.as_ref();
+        start
+            .ancestors()
+            .find(|d| d.join(META_DIR).is_dir())
+            .map(Repo::open)
+            .unwrap_or_else(|| Err(Error::msg(format!("not a repository (or any parent): {}", start.display()))))
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn put_obj<T: Serialize>(&self, value: &T) -> Result<ChunkId> {
+        Ok(self.store.put(&encode(value)?)?)
+    }
+
+    pub(crate) fn get_obj<T: DeserializeOwned>(&self, id: &ChunkId) -> Result<T> {
+        decode(&self.store.get(id)?)
+    }
+
+    pub fn read_commit(&self, id: &ChunkId) -> Result<Commit> {
+        self.get_obj(id)
+    }
+
+    /// Flattens a tree into `path -> file`, validating every name read back from storage.
+    fn flatten_tree(&self, id: &ChunkId, prefix: &str, depth: usize, out: &mut Files) -> Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Format("tree too deep".into()));
+        }
+        let tree: Tree = self.get_obj(id)?;
+        for e in tree.entries {
+            let name = match sanitize_rel_path(&e.name) {
+                Some((n, segs)) if segs.len() == 1 && n == e.name => n,
+                _ => return Err(Error::Format(format!("unsafe path in tree: {:?}", e.name))),
+            };
+            let path = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            match e.kind {
+                Kind::File => {
+                    out.insert(path, FileMeta { blob: e.id, exec: e.exec });
+                }
+                Kind::Dir => self.flatten_tree(&e.id, &path, depth + 1, out)?,
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_files(&self, commit: &ChunkId) -> Result<Files> {
+        let mut out = Files::new();
+        self.flatten_tree(&self.read_commit(commit)?.tree, "", 0, &mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn head_files(&self) -> Result<Files> {
+        self.head_commit()?.map_or_else(|| Ok(Files::new()), |c| self.commit_files(&c))
+    }
+
+    /// Builds and stores the tree objects for `files`; returns the root tree id.
+    fn write_tree(&self, files: &Files) -> Result<ChunkId> {
+        #[derive(Default)]
+        struct Node {
+            files: BTreeMap<String, FileMeta>,
+            dirs: BTreeMap<String, Node>,
+        }
+        let mut root = Node::default();
+        for (path, meta) in files {
+            let mut node = &mut root;
+            let mut parts = path.split('/').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_some() {
+                    node = node.dirs.entry(part.to_string()).or_default();
+                } else {
+                    node.files.insert(part.to_string(), *meta);
+                }
+            }
+        }
+        fn store(repo: &Repo, node: &Node) -> Result<ChunkId> {
+            let mut entries = Vec::new();
+            for (name, m) in &node.files {
+                entries.push(TreeEntry { name: name.clone(), kind: Kind::File, exec: m.exec, id: m.blob });
+            }
+            for (name, sub) in &node.dirs {
+                entries.push(TreeEntry { name: name.clone(), kind: Kind::Dir, exec: false, id: store(repo, sub)? });
+            }
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            repo.put_obj(&Tree { entries })
+        }
+        store(self, &root)
+    }
+
+    /// Working-tree changes relative to HEAD. Updates the scan cache as a side effect.
+    pub fn status(&self) -> Result<Status> {
+        let scan = self.scan()?;
+        index::save(&self.meta, &scan.index)?;
+        Ok(diff(&self.head_files()?, &scan.files))
+    }
+
+    /// Like [`status`](Self::status), also reporting how many files had to be hashed.
+    pub fn status_with_stats(&self) -> Result<(Status, crate::ScanStats)> {
+        let scan = self.scan()?;
+        index::save(&self.meta, &scan.index)?;
+        Ok((diff(&self.head_files()?, &scan.files), scan.stats))
+    }
+
+    /// Snapshots the whole working tree as a new commit on the current branch (or detached HEAD).
+    pub fn commit(&self, message: &str, author: &str) -> Result<ChunkId> {
+        let scan = self.scan()?;
+        let parent = self.head_commit()?;
+        let tree = self.write_tree(&scan.files)?;
+        let unchanged = match parent {
+            Some(p) => self.read_commit(&p)?.tree == tree,
+            None => scan.files.is_empty(),
+        };
+        if unchanged {
+            return Err(Error::msg("nothing to commit"));
+        }
+        let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let id = self.put_obj(&Commit { tree, parents: parent.into_iter().collect(), author: author.into(), time, message: message.into() })?;
+        match self.head()? {
+            Head::Branch(name) => self.set_branch(&name, &id)?,
+            Head::Detached(_) => self.write_head(&Head::Detached(id))?,
+        }
+        index::save(&self.meta, &scan.index)?;
+        Ok(id)
+    }
+
+    /// History reachable from HEAD, newest first.
+    pub fn log(&self) -> Result<Vec<(ChunkId, Commit)>> {
+        let mut out: Vec<(ChunkId, Commit)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut pending: Vec<ChunkId> = self.head_commit()?.into_iter().collect();
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let c = self.read_commit(&id)?;
+            pending.extend(&c.parents);
+            out.push((id, c));
+        }
+        out.sort_by(|a, b| b.1.time.cmp(&a.1.time));
+        Ok(out)
+    }
+}

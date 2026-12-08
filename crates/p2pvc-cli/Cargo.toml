@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "p2pvc-cli"
 version.workspace = true
 edition.workspace = true
@@ -7,3 +7,10 @@ license.workspace = true
 [[bin]]
 name = "p2pvc"
 path = "src/main.rs"
+
+[dependencies]
+p2pvc-vcs = { path = "../p2pvc-vcs" }
+
+[dev-dependencies]
+tempfile = "3"
+

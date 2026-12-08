@@ -94,6 +94,23 @@ Plus `electron/` (main + preload, cienka warstwa nad `p2pvc-node`) i `frontend/`
    `.p2pvcattributes` (glob → handler). Handlery binarne (.blend, .uasset…) jako
    wtyczki w późniejszym etapie.
 
+### 6a. Uniwersalne wykrywanie zależności (wymóg użytkownika: uniwersalnie, nie pod jeden typ projektu)
+- Skaner przechodzi wszystkie pliki tekstowe i ciągi znaków w binarnych, szuka:
+  ścieżek absolutnych (`X:\`, `X:/`, `X:\\` w JSON, `file:///X:/`, UNC), ścieżek względnych
+  pasujących do istniejących plików repo oraz zmiennych typu `%~dp0`.
+- Wzorzec dysku musi mieć granicę słowa: `(?<![A-Za-z0-9])[A-Za-z]:[\\/]`, inaczej `https://`
+  daje fałszywe `s:/` (sprawdzone na przykładowym serwerze).
+- Przepisywane są TYLKO ścieżki wewnątrz zadeklarowanych korzeni (repo + korzenie zewnętrzne).
+  Ścieżki obce (np. `C:\buildbot\...` wkompilowane w .exe/.dll) są ignorowane.
+- Automatyczna propozycja korzeni: przy pierwszym commicie skaner grupuje znalezione ścieżki
+  absolutne po wspólnych prefiksach i proponuje tokeny (np. `D:\redm-server` = `{PROJECT}`,
+  `D:\Biblioteka` = `{ASSETS}`); użytkownik zatwierdza w UI/CLI.
+- Binarki: zamiana tylko gdy format na to pozwala (handler zna długości/offsety) albo nowa
+  ścieżka mieści się w tej samej długości bajtów; w przeciwnym razie raport, nigdy cicha korupcja.
+- Przykład testowy (tylko korpus, nie specjalizacja): `D:\redm-server` (u współpracowniczki `E:\...`):
+  `mariadb\data\my.ini` (`datadir=D:/redm-server/...`), `txData\default\config.json`,
+  `.bat` z `%~dp0` (już przenośne — nie ruszać), `server.cfg` ścieżki względne.
+
 ## 7. Przechowywanie lokalne
 Konfigurowalne per urządzenie: pełna historia, częściowy klon (obiekty na
 żądanie), albo ostatnie N wersji. Węzeł seed zawsze pełny.
