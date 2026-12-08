@@ -98,6 +98,12 @@ impl Repo {
         &self.root
     }
 
+    /// Path mapper with the roots of this repository and device (`.p2pvc/roots.toml`, `.p2pvc/local/roots.toml`).
+    /// Commits store canonical file content; checkout expands it back to this device's paths.
+    pub fn mapper(&self) -> Result<p2pvc_pathmap::PathMapper> {
+        Ok(p2pvc_pathmap::PathMapper::load(&self.root)?)
+    }
+
     pub(crate) fn put_obj<T: Serialize>(&self, value: &T) -> Result<ChunkId> {
         Ok(self.store.put(&encode(value)?)?)
     }

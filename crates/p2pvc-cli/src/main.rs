@@ -1,13 +1,14 @@
 //! `p2pvc` command line (hand-written argument parsing).
 
+use p2pvc_pathmap::{add_search_dir, scan_folder, set_local_root, suggest_roots, FileIndex, RootMap, Wanted};
 use p2pvc_vcs::{ChunkId, Repo};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-const COMMANDS: &[&str] = &["init", "status", "commit", "log", "checkout", "branch", "roots"];
+const COMMANDS: &[&str] = &["init", "status", "commit", "log", "checkout", "branch", "roots", "paths"];
 
 fn usage() {
     println!(
-        "p2pvc {}\n\nUsage: p2pvc <command>\n\nCommands:\n  init\n  status\n  commit -m <message>\n  log\n  checkout [-f] <branch|commit>\n  branch [list | create <name> | switch [-f] <name>]\n  roots\n\nOptions: -V, --version  -h, --help",
+        "p2pvc {}\n\nUsage: p2pvc <command>\n\nCommands:\n  init\n  status\n  commit -m <message>\n  log\n  checkout [-f] <branch|commit>\n  branch [list | create <name> | switch [-f] <name>]\n  roots [list | suggest | set <TOKEN> <path> | search [<path>]]\n  paths scan [--missing]\n\nOptions: -V, --version  -h, --help",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -34,6 +35,85 @@ fn format_time(secs: i64) -> String {
 
 fn short(id: &ChunkId) -> String {
     id.to_hex()[..12].to_string()
+}
+
+fn roots_cmd(repo: &Repo, rest: &[String]) -> p2pvc_vcs::Result<()> {
+    let root = repo.root();
+    match rest {
+        [] => roots_cmd(repo, &["list".to_string()])?,
+        [sub] if sub == "list" => {
+            for info in RootMap::load(root)?.list() {
+                let path = info.path.map_or_else(|| "(not mapped on this device)".to_string(), |p| p.to_native_string());
+                println!("{:<16} {path}{}", info.token, info.description.map(|d| format!("  # {d}")).unwrap_or_default());
+            }
+        }
+        [sub] if sub == "suggest" => {
+            let mapper = repo.mapper()?;
+            let suggestions = suggest_roots(&scan_folder(root, &mapper)?, mapper.roots());
+            if suggestions.is_empty() {
+                println!("no absolute paths outside the known roots");
+            }
+            for s in &suggestions {
+                println!("{:<16} {}  ({} reference(s) in {} file(s), e.g. {})", s.token, s.path, s.references, s.files, s.examples.first().map_or("", String::as_str));
+            }
+            if !suggestions.is_empty() {
+                println!("apply with: p2pvc roots set <TOKEN> <path>");
+            }
+        }
+        [sub, token, path] if sub == "set" => {
+            set_local_root(root, token, path)?;
+            println!("{token} = {path}");
+        }
+        [sub] if sub == "search" => RootMap::load(root)?.search_dirs().iter().for_each(|d| println!("{}", d.to_native_string())),
+        [sub, path] if sub == "search" => add_search_dir(root, path)?,
+        _ => return Err(p2pvc_vcs::Error::msg("bad arguments for 'roots' (see --help)")),
+    }
+    Ok(())
+}
+
+fn paths_cmd(repo: &Repo, rest: &[String]) -> p2pvc_vcs::Result<()> {
+    let missing = match rest {
+        [sub] if sub == "scan" => false,
+        [sub, flag] if sub == "scan" && flag == "--missing" => true,
+        _ => return Err(p2pvc_vcs::Error::msg("bad arguments for 'paths' (see --help)")),
+    };
+    let mapper = repo.mapper()?;
+    let report = scan_folder(repo.root(), &mapper)?;
+    let index = if missing {
+        let dirs: Vec<PathBuf> = mapper.roots().search_dirs().iter().chain(mapper.roots().resolved().map(|(_, r)| r)).map(|r| r.to_path_buf()).filter(|p| p.is_dir()).collect();
+        Some(FileIndex::build(&dirs)?)
+    } else {
+        None
+    };
+    let (mut inside, mut foreign, mut absent) = (0, 0, 0);
+    for f in &report.files {
+        println!("{}{}", f.rel, if f.binary { "  (binary: reported only, never rewritten)" } else { "" });
+        for r in &f.refs {
+            let tag = match (&r.token, r.regular) {
+                (Some(t), true) => format!("[{t}]"),
+                (Some(t), false) => format!("[{t}, irregular: not rewritten]"),
+                (None, _) => "[foreign]".to_string(),
+            };
+            println!("  {tag} {}", r.text);
+            if r.in_root() { inside += 1 } else { foreign += 1 }
+            if let (Some(index), true) = (&index, r.in_root() && cfg!(windows) && !Path::new(&r.native).exists()) {
+                absent += 1;
+                println!("    MISSING: {}", r.native);
+                for c in index.find(&Wanted::from_path(&r.native)).iter().take(3) {
+                    println!("      candidate ({:?}{}): {}", c.confidence, if c.auto_fix_allowed() { ", safe to apply" } else { "" }, c.path.display());
+                }
+            }
+        }
+    }
+    println!("{} path reference(s) in {} file(s): {inside} inside roots, {foreign} foreign{}", inside + foreign, report.files.len(), if missing { format!(", {absent} missing") } else { String::new() });
+    if report.skipped_large > 0 {
+        println!("{} file(s) above the size limit were not scanned", report.skipped_large);
+    }
+    let map = mapper.roots();
+    if !map.unmapped().is_empty() {
+        println!("warning: not mapped on this device: {} (use: p2pvc roots set <TOKEN> <path>)", map.unmapped().join(", "));
+    }
+    Ok(())
 }
 
 fn command(dir: &Path, cmd: &str, rest: &[String]) -> p2pvc_vcs::Result<()> {
@@ -70,6 +150,8 @@ fn command(dir: &Path, cmd: &str, rest: &[String]) -> p2pvc_vcs::Result<()> {
         ("branch", [sub, name]) if sub == "create" => repo.create_branch(name)?,
         ("branch", [sub, name]) if sub == "switch" => repo.switch_branch(name, false)?,
         ("branch", [sub, flag, name]) if sub == "switch" && flag == "-f" => repo.switch_branch(name, true)?,
+        ("roots", _) => roots_cmd(&repo, rest)?,
+        ("paths", _) => paths_cmd(&repo, rest)?,
         _ => return Err(p2pvc_vcs::Error::msg(format!("bad arguments for '{cmd}' (see --help)"))),
     }
     Ok(())
@@ -79,7 +161,6 @@ fn run_in(dir: &Path, args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         None | Some("-h") | Some("--help") => usage(),
         Some("-V") | Some("--version") => println!("p2pvc {}", env!("CARGO_PKG_VERSION")),
-        Some("roots") => println!("not implemented yet"),
         Some(cmd) if COMMANDS.contains(&cmd) => {
             if let Err(e) = command(dir, cmd, &args[1..]) {
                 eprintln!("error: {e}");
@@ -135,6 +216,26 @@ mod tests {
         assert_eq!(run(p, &["checkout", "dev"]), 0);
         assert_eq!(run(p, &["log"]), 0);
         assert_eq!(run(p, &["checkout", "nope"]), 1);
+    }
+
+    #[test]
+    fn roots_and_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        assert_eq!(run(p, &["roots"]), 1); // not a repository
+        assert_eq!(run(p, &["init"]), 0);
+        std::fs::write(p.join("a.cfg"), "lib=E:/Biblioteka/models/a.fbx\nsys=C:/Windows/x.dll\n").unwrap();
+        assert_eq!(run(p, &["roots", "list"]), 0);
+        assert_eq!(run(p, &["roots", "suggest"]), 0);
+        assert_eq!(run(p, &["roots", "set", "LIB", "E:\\Biblioteka"]), 0);
+        assert_eq!(run(p, &["roots", "set", "PROJECT", "E:\\x"]), 1);
+        assert_eq!(run(p, &["roots", "set", "bad", "E:\\x"]), 1);
+        assert_eq!(run(p, &["roots", "search", "E:\\Downloads"]), 0);
+        assert_eq!(run(p, &["paths", "scan"]), 0);
+        assert_eq!(run(p, &["paths", "scan", "--missing"]), 0);
+        assert_eq!(run(p, &["paths"]), 1);
+        assert_eq!(run(p, &["commit", "-m", "mapped"]), 0);
+        assert_eq!(run(p, &["status"]), 0);
     }
 
     #[test]

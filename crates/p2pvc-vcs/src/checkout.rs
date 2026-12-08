@@ -6,6 +6,7 @@ use crate::repo::{diff, Repo};
 use crate::scan::FileMeta;
 use crate::{index, Error, Result};
 use p2pvc_chunkstore::ChunkId;
+use p2pvc_pathmap::{PathMapper, MAX_MAPPED_SIZE};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -27,7 +28,7 @@ fn set_exec(_: &Path, _: bool) -> std::io::Result<()> {
 
 impl Repo {
     /// Writes one file from its blob via a temp file, verifying the whole-file hash.
-    fn restore_file(&self, rel: &str, meta: &FileMeta) -> Result<()> {
+    fn restore_file(&self, mapper: &PathMapper, rel: &str, meta: &FileMeta) -> Result<()> {
         let blob: Blob = self.get_obj(&meta.blob)?;
         let dest = self.root.join(rel);
         if dest.is_dir() {
@@ -40,13 +41,24 @@ impl Repo {
         let written = (|| -> Result<()> {
             let mut file = fs::File::create(&tmp)?;
             let mut hasher = blake3::Hasher::new();
+            // Files small enough for path rewriting are assembled in memory first; larger ones are streamed.
+            let buffered = blob.size <= MAX_MAPPED_SIZE as u64;
+            let mut buf = Vec::new();
             for chunk in &blob.chunks {
                 let data = self.store.get(&chunk.id)?;
                 hasher.update(&data);
-                file.write_all(&data)?;
+                if buffered {
+                    buf.extend_from_slice(&data);
+                } else {
+                    file.write_all(&data)?;
+                }
             }
             if hasher.finalize().as_bytes() != &blob.hash.0 {
                 return Err(Error::Format(format!("content hash mismatch for {rel}")));
+            }
+            if buffered {
+                let name = rel.rsplit('/').next().unwrap_or(rel);
+                file.write_all(mapper.expand_bytes(name, &buf).as_deref().unwrap_or(&buf))?;
             }
             drop(file);
             set_exec(&tmp, meta.exec)?;
@@ -87,6 +99,7 @@ impl Repo {
     /// Refuses when there are uncommitted changes unless `force` (which discards them).
     pub fn checkout(&self, target: &str, force: bool) -> Result<()> {
         let (branch, commit) = self.resolve(target)?;
+        let mapper = self.mapper()?;
         let scan = self.scan()?;
         let current = self.head_files()?;
         if !force && !diff(&current, &scan.files).is_clean() {
@@ -102,7 +115,7 @@ impl Repo {
             if scan.files.get(path).is_some_and(|f| f.blob == meta.blob) {
                 continue;
             }
-            self.restore_file(path, meta)?;
+            self.restore_file(&mapper, path, meta)?;
             index.remove(path); // freshly written: its mtime is "racy", so rescan next time
         }
         index::save(&self.meta, &index)?;

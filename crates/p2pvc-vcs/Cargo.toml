@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "p2pvc-vcs"
 version.workspace = true
 edition.workspace = true
@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 p2pvc-chunkstore = { path = "../p2pvc-chunkstore" }
+p2pvc-pathmap = { path = "../p2pvc-pathmap" }
 p2pvc-shared = { path = "../p2pvc-shared" }
 blake3 = "1"
 ciborium = "0.2"

@@ -34,3 +34,9 @@ impl From<std::io::Error> for Error {
         Error::Io(e)
     }
 }
+
+impl From<p2pvc_pathmap::Error> for Error {
+    fn from(e: p2pvc_pathmap::Error) -> Self {
+        Error::Msg(e.to_string())
+    }
+}

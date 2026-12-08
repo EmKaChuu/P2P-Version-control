@@ -7,10 +7,14 @@ use crate::repo::Repo;
 use crate::{Error, Result};
 use ignore::WalkBuilder;
 use p2pvc_chunkstore::ChunkId;
+use p2pvc_pathmap::PathMapper;
 use p2pvc_shared::rel_path::sanitize_rel_path;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// Reserved index key (never a valid path) holding the fingerprint of the roots the cache was built with.
+const ROOTS_KEY: &str = "\0roots";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileMeta {
@@ -86,9 +90,13 @@ impl Repo {
         Ok(out)
     }
 
-    /// Chunks a file into the store and returns the id of its stored blob object.
-    fn hash_file(&self, path: &std::path::Path) -> Result<ChunkId> {
-        let (chunks, hash) = self.store.chunk_file_hashed(path)?;
+    /// Chunks a file into the store and returns the id of its stored blob object. Files with absolute paths inside
+    /// a mapped root are stored in canonical form (`{TOKEN}/...`), so the blob does not depend on the device.
+    fn hash_file(&self, mapper: &PathMapper, path: &std::path::Path) -> Result<ChunkId> {
+        let (chunks, hash) = match mapper.canonicalize_file(path)? {
+            Some(canonical) => self.store.chunk_reader(&canonical[..])?,
+            None => self.store.chunk_file_hashed(path)?,
+        };
         let size = chunks.iter().map(|c| u64::from(c.len)).sum();
         Ok(self.store.put(&encode(&Blob { chunks, size, hash })?)?)
     }
@@ -96,7 +104,13 @@ impl Repo {
     /// Scans the working tree. Hashed files are stored as objects; the returned index is the
     /// updated cache (the caller decides whether to save it).
     pub(crate) fn scan(&self) -> Result<Scan> {
-        let old = index::load(&self.meta);
+        let mapper = self.mapper()?;
+        // Cached blobs are canonical forms, which depend on the roots: a remapped device rescans everything.
+        let fingerprint = ChunkId(mapper.fingerprint());
+        let mut old = index::load(&self.meta);
+        if old.remove(ROOTS_KEY).map(|e| e.blob) != Some(fingerprint) {
+            old.clear();
+        }
         let hashed: Vec<(Candidate, ChunkId, bool)> = self
             .walk()?
             .into_par_iter()
@@ -104,7 +118,7 @@ impl Repo {
                 let hit = old.get(&c.rel).filter(|e| e.size == c.size && c.mtime == Some((e.mtime_secs, e.mtime_nanos)));
                 match hit {
                     Some(e) => Ok((c, e.blob, false)),
-                    None => self.hash_file(&c.abs).map(|b| (c, b, true)),
+                    None => self.hash_file(&mapper, &c.abs).map(|b| (c, b, true)),
                 }
             })
             .collect::<Result<_>>()?;
@@ -116,6 +130,7 @@ impl Repo {
             }
             files.insert(c.rel, FileMeta { blob, exec: c.exec });
         }
+        index.insert(ROOTS_KEY.into(), IndexEntry { size: 0, mtime_secs: 0, mtime_nanos: 0, blob: fingerprint });
         Ok(Scan { files, index, stats })
     }
 }

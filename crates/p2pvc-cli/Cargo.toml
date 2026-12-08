@@ -1,4 +1,4 @@
-﻿[package]
+[package]
 name = "p2pvc-cli"
 version.workspace = true
 edition.workspace = true
@@ -9,6 +9,7 @@ name = "p2pvc"
 path = "src/main.rs"
 
 [dependencies]
+p2pvc-pathmap = { path = "../p2pvc-pathmap" }
 p2pvc-vcs = { path = "../p2pvc-vcs" }
 
 [dev-dependencies]
