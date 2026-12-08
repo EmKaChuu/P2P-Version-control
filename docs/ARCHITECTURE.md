@@ -1,0 +1,110 @@
+# P2P Version Control — architektura (szkic v0.1, 2026-12-08)
+
+Status: szkic oparty na rekomendowanych odpowiedziach z kwestionariusza
+(1A 2C 3C 4C 5C 6D 7B 8D 9A 10D). Zostanie poprawiony po odpowiedziach użytkownika.
+
+Odpowiedzi użytkownika: **1D** (narzędzie ogólne, bez specjalizacji pod typ projektu).
+
+## 1. Cel
+Kontrola wersji dużych projektów (gry, 3D, media; GB–TB) przez sieć P2P, bez
+centralnego serwera. Kluczowa funkcja: automatyczne przepisywanie ścieżek w
+plikach projektu na lokalizacje obowiązujące na danym urządzeniu.
+
+## 2. Warstwy
+
+```
+┌──────────────── UI ────────────────┐
+│  Tauri (Rust)     │  Electron (JS) │   ten sam frontend HTML/JS
+│  invoke('ipc')    │  preload API   │   (shim jak w Funicular)
+└─────────┬─────────┴───────┬────────┘
+          │                 │ napi-rs (moduł natywny)
+┌─────────▼─────────────────▼────────┐
+│        p2pvc-core (Rust)           │
+│  vcs · chunkstore · pathmap · net  │
+└────────────────────────────────────┘
+```
+
+Jedna logika w Rust (cargo workspace). Tauri wywołuje ją bezpośrednio,
+Electron przez moduł `p2pvc-node` (napi-rs). Frontend jest wspólny.
+
+## 3. Crate'y (cargo workspace `crates/`)
+
+| crate | rola | źródło w Funicular |
+|---|---|---|
+| `p2pvc-shared` | ścieżki, sanityzacja, path_guard, long path | `funicular-shared` (path_guard.rs, folder.rs) |
+| `p2pvc-chunkstore` | magazyn bloków adresowanych treścią (BLAKE3, FastCDC), pakowanie, GC | nowy; idea `.part`+bitfield z `funicular-blockmap` |
+| `p2pvc-vcs` | drzewa Merkle, commity (DAG), gałęzie, refy, blokady, statusy, skaner z cache mtime/size | nowy; manifest z `folderBundle` |
+| `p2pvc-pathmap` | mapowanie ścieżek i przepisywanie plików (sekcja 6) | nowy |
+| `p2pvc-net` | tożsamość Ed25519, handshake, topic, swarm (peeroxide), protokół `want/have/get` bloków, wieloźródłowe pobieranie | `funicular-net` (node, peer, session, handshake, framing, topic, invite) + port `fileSwarm.js` |
+| `p2pvc-store` | klucze w keyring, vault, zaszyfrowana konfiguracja | `funicular-store` (vault, disk, encrypted) |
+| `p2pvc-app` | aplikacja Tauri 2 | szablon `funicular-app` |
+| `p2pvc-node` | binding napi-rs dla Electron | nowy |
+
+Plus `electron/` (main + preload, cienka warstwa nad `p2pvc-node`) i `frontend/`.
+
+## 4. Model danych
+- **Blok (chunk)**: FastCDC, średnio 1 MiB (min 256 KiB, max 4 MiB), id = BLAKE3.
+  Małe pliki (< 256 KiB) to pojedynczy blok. Deduplikacja między plikami i wersjami.
+- **Plik (blob)**: lista id bloków + rozmiar + hash całości.
+- **Drzewo (tree)**: posortowane wpisy `{nazwa, typ, tryb, id}`; id = BLAKE3 serializacji.
+- **Commit**: `{tree, parents[], autor (klucz), czas, opis}` podpisany Ed25519.
+- **Refy**: gałęzie `refs/heads/*`; aktualizacja podpisana, ostatni-wygrywa z
+  wykryciem rozbieżności (fork = konflikt do rozwiązania w UI).
+- **Blokady**: `locks/<ścieżka>` = {posiadacz, czas, podpis}; rozgłaszane w sieci,
+  wymuszane dla typów binarnych z `.p2pvcattributes`.
+- Format obiektów: CBOR + nagłówek wersji; obiekty w `.p2pvc/objects/` (pakowane).
+
+## 5. Sieć
+- Tożsamość urządzenia/użytkownika: Ed25519 (jak Funicular), klucz w keyring.
+- Repozytorium = topic `BLAKE3("p2pvc/repo" + repoId)`; repoId = hash klucza założyciela + losowe.
+- Handshake Funicular (podpis wiązany z kluczami Noise) bez pól czatu; dopuszczenie
+  tylko członków z listy ACL repozytorium (role: właściciel / zapis / odczyt).
+- Protokół (protomux kanał `p2pvc/sync/1`): `refs`, `want-objects`, `have(bitmapa)`,
+  `get(chunk ids)`, `blk`, `lock`, `unlock`. Rarest-first i 4 żądania w locie na
+  peera (algorytm z `fileSwarm.js`), kontrola przepływu kredytami.
+- Węzeł „seed” (zawsze włączony PC/NAS) to zwykły peer z pełną historią, tryb headless (CLI).
+- Fallback przy trudnym NAT: relay (do ustalenia po etapie 3).
+
+## 6. Mapowanie ścieżek (pathmap) — funkcja kluczowa
+1. **Korzenie (roots)**: repozytorium deklaruje tokeny w `.p2pvc/roots.toml`
+   (np. `PROJECT`, `ASSETS`, `ENGINE`). Każde urządzenie ma lokalną, nie
+   wersjonowaną tabelę `token → ścieżka` (np. `ASSETS = D:\Biblioteka`).
+2. **Postać kanoniczna w repo**: przy commicie ścieżki absolutne w plikach
+   tekstowych pasujące do lokalnego korzenia są zamieniane na `{ASSETS}/...`
+   (separator `/`). Plik w repo jest więc niezależny od urządzenia.
+3. **Checkout**: tokeny są rozwijane do lokalnych ścieżek w formacie, jakiego
+   oczekuje plik (separator, escapowanie JSON `\\`, cudzysłowy XML, URL-encoding).
+4. **Brakujące pliki**: gdy rozwinięta ścieżka nie istnieje, indeks (nazwa +
+   rozmiar + BLAKE3) lokalnych katalogów wskazanych przez użytkownika proponuje
+   kandydatów; pewne trafienia (zgodny hash) naprawiane automatycznie, reszta w raporcie.
+5. **Bezpieczeństwo**: każda zmiana pliku jest odwracalna (hash przed/po zapisany
+   w dzienniku), status nie pokazuje przepisanych ścieżek jako zmian użytkownika
+   (porównanie na postaci kanonicznej).
+6. **Formaty**: rdzeń dla plików tekstowych (wykrycie kodowania, UTF-8/16), reguły w
+   `.p2pvcattributes` (glob → handler). Handlery binarne (.blend, .uasset…) jako
+   wtyczki w późniejszym etapie.
+
+## 7. Przechowywanie lokalne
+Konfigurowalne per urządzenie: pełna historia, częściowy klon (obiekty na
+żądanie), albo ostatnie N wersji. Węzeł seed zawsze pełny.
+
+## 8. UI
+Prosty interfejs narzędziowy: drzewo plików ze statusem, historia, porównanie,
+blokady, mapowanie korzeni, lista peerów. Później integracja z Eksploratorem
+(ikony nakładki, menu kontekstowe).
+
+## 9. Etapy
+1. **Szkielet**: workspace, `p2pvc-shared` (port path_guard/sanitize), CI testów, CLI `p2pvc`.
+2. **Chunkstore + VCS lokalnie**: init, add/commit, log, checkout, status ze skanerem z cache. CLI.
+3. **Pathmap**: roots, kanonizacja/rozwijanie, indeks brakujących plików, testy na korpusie przykładów.
+4. **Sieć**: port tożsamości/handshake/swarm, sync refów i bloków między dwoma węzłami (test two_nodes).
+5. **Blokady, ACL, role, zaproszenia.**
+6. **Tauri UI** na rdzeniu.
+7. **Electron** przez napi-rs, ten sam frontend.
+8. Częściowe klony, seed headless, relay, integracja z Eksploratorem, wtyczki binarne.
+
+## 10. Ryzyka
+- `peeroxide` (Rust Hyperswarm) to największe ryzyko dostaw/utrzymania; w Funicular
+  działa i ma testy interop, ale trzeba sprawdzić dojrzałość.
+- Przepisywanie ścieżek w plikach binarnych bywa niemożliwe bez wiedzy o formacie.
+- Wydajność skanowania TB: cache mtime/size + równoległy BLAKE3 + watcher systemu plików.

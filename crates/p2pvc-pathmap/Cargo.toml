@@ -1,0 +1,5 @@
+[package]
+name = "p2pvc-pathmap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
