@@ -303,6 +303,20 @@ pub fn set_local_root(repo: &Path, token: &str, path: &str) -> Result<()> {
     write_toml(&file, &local)
 }
 
+/// Sets this device's path for `token` without declaring the token in `.p2pvcroots.toml`. Used before the first
+/// checkout of a cloned repository: the declaration arrives with the checkout, and entries for tokens that are
+/// never declared are ignored when the map is loaded.
+pub fn preset_local_root(repo: &Path, token: &str, path: &str) -> Result<()> {
+    if token == PROJECT || !is_valid_token(token) {
+        return Err(Error::Invalid(format!("invalid token name: {token}")));
+    }
+    let root = RootPath::parse(path)?;
+    let file = local_path(repo);
+    let mut local: LocalFile = read_toml(&file)?;
+    local.roots.insert(token.to_string(), root.to_native_string());
+    write_toml(&file, &local)
+}
+
 /// Adds a folder for the missing-file finder.
 pub fn add_search_dir(repo: &Path, path: &str) -> Result<()> {
     let root = RootPath::parse(path)?.to_native_string();

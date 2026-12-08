@@ -1,4 +1,4 @@
-﻿//! Local version control: snapshots of a folder stored in a content-addressed chunk store.
+//! Local version control: snapshots of a folder stored in a content-addressed chunk store.
 //!
 //! Layout inside the working folder:
 //! ```text
@@ -18,6 +18,7 @@ mod objects;
 mod refs;
 mod repo;
 mod scan;
+mod sync;
 mod text;
 
 pub use attributes::{Attributes, FileAttrs};
@@ -27,4 +28,5 @@ pub use p2pvc_chunkstore::{ChunkId, ChunkRef};
 pub use refs::Head;
 pub use repo::{Repo, Status, MAX_TREE_ENTRIES};
 pub use scan::ScanStats;
+pub use sync::Advance;
 pub use text::is_text;

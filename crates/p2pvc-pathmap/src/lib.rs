@@ -26,5 +26,5 @@ pub use mapper::{PathMapper, MAX_MAPPED_SIZE};
 pub use missing::{Candidate, Confidence, FileIndex, Wanted};
 pub use report::{scan_folder, FileReport, FolderReport, PathRef};
 pub use rewrite::{canonicalize_str, expand_str, Canonicalized, Expanded, Rewrite, Skipped};
-pub use roots::{add_search_dir, declare_root, DECL_FILE, is_valid_token, set_local_root, RootInfo, RootMap, RootPath, RootPrefix, PROJECT};
+pub use roots::{add_search_dir, declare_root, DECL_FILE, is_valid_token, preset_local_root, set_local_root, RootInfo, RootMap, RootPath, RootPrefix, PROJECT};
 pub use suggest::{suggest_roots, Suggestion};

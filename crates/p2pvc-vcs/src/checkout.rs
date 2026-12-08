@@ -67,7 +67,7 @@ fn set_exec(_: &Path, _: bool) -> std::io::Result<()> {
 
 impl Repo {
     /// Writes one file from its blob via a temp file, verifying the whole-file hash.
-    fn restore_file(&self, mapper: &PathMapper, rel: &str, meta: &FileMeta) -> Result<()> {
+    pub(crate) fn restore_file(&self, mapper: &PathMapper, rel: &str, meta: &FileMeta) -> Result<()> {
         let blob: Blob = self.get_obj(&meta.blob)?;
         check_blob(&blob)?;
         ensure_no_links(&self.root, rel)?;
@@ -122,7 +122,7 @@ impl Repo {
     }
 
     /// Removes a file and then its parent folders while they are empty. Never goes through (or removes) a link.
-    fn remove_tracked(&self, rel: &str) -> Result<()> {
+    pub(crate) fn remove_tracked(&self, rel: &str) -> Result<()> {
         ensure_no_links(&self.root, rel)?;
         let path = self.root.join(rel);
         if fs::remove_file(&path).is_ok() {
@@ -151,30 +151,65 @@ impl Repo {
     /// Refuses when there are uncommitted changes unless `force` (which discards them).
     pub fn checkout(&self, target: &str, force: bool) -> Result<()> {
         let (branch, commit) = self.resolve(target)?;
+        self.materialize(&commit, force, false)?;
+        self.write_head(&match branch {
+            Some(name) => Head::Branch(name),
+            None => Head::Detached(commit),
+        })
+    }
+
+    /// Writes the files of `commit` into the working tree (HEAD is not moved). Normally refuses uncommitted changes
+    /// unless `force`. With `adopt`, local files that HEAD does not track are left alone and only a tracked or
+    /// untracked file whose content differs from the commit's counts as a conflict (an existing project folder
+    /// joining a repository); `force` overwrites those.
+    pub(crate) fn materialize(&self, commit: &ChunkId, force: bool, adopt: bool) -> Result<()> {
         let mapper = self.mapper()?;
         let scan = self.scan()?;
         let current = self.head_files()?;
-        if !force && !diff(&current, &scan.files).is_clean() {
+        let wanted = self.commit_files(commit)?;
+        if adopt {
+            if !force {
+                let conflicts: Vec<&String> = wanted
+                    .iter()
+                    .filter(|(p, m)| scan.files.get(*p).is_some_and(|f| f.blob != m.blob && current.get(*p).map(|c| c.blob) != Some(f.blob)))
+                    .map(|(p, _)| p)
+                    .collect();
+                if !conflicts.is_empty() {
+                    let shown: Vec<&str> = conflicts.iter().take(10).map(|p| p.as_str()).collect();
+                    return Err(Error::msg(format!(
+                        "{} local file(s) differ from the repository (use force to overwrite): {}{}",
+                        conflicts.len(),
+                        shown.join(", "),
+                        if conflicts.len() > shown.len() { ", ..." } else { "" }
+                    )));
+                }
+            }
+        } else if !force && !diff(&current, &scan.files).is_clean() {
             return Err(Error::msg("uncommitted changes; commit them or use force"));
         }
-        let wanted = self.commit_files(&commit)?;
         let mut index = scan.index;
         for path in current.keys().filter(|p| !wanted.contains_key(*p)) {
             self.remove_tracked(path)?;
             index.remove(path);
         }
+        // The root declarations come with the commit: write them first and reload the mapper, so that a device
+        // that preset its local roots (a fresh clone) expands the tokens of every other file.
+        let mut mapper = mapper;
+        if let Some(meta) = wanted.get(p2pvc_pathmap::DECL_FILE) {
+            if scan.files.get(p2pvc_pathmap::DECL_FILE).map(|f| f.blob) != Some(meta.blob) {
+                self.restore_file(&mapper, p2pvc_pathmap::DECL_FILE, meta)?;
+                index.remove(p2pvc_pathmap::DECL_FILE);
+                mapper = self.mapper()?;
+            }
+        }
         for (path, meta) in &wanted {
-            if scan.files.get(path).is_some_and(|f| f.blob == meta.blob) {
+            if path == p2pvc_pathmap::DECL_FILE || scan.files.get(path).is_some_and(|f| f.blob == meta.blob) {
                 continue;
             }
             self.restore_file(&mapper, path, meta)?;
             index.remove(path); // freshly written: its mtime is "racy", so rescan next time
         }
-        index::save(&self.meta, &index)?;
-        self.write_head(&match branch {
-            Some(name) => Head::Branch(name),
-            None => Head::Detached(commit),
-        })
+        index::save(&self.meta, &index)
     }
 
     /// Creates a branch at the current commit (does not switch to it).

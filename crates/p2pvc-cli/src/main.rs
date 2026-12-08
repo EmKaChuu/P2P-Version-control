@@ -1,5 +1,7 @@
 //! `p2pvc` command line (hand-written argument parsing).
 
+mod net_cmds;
+
 use p2pvc_pathmap::{add_search_dir, scan_folder, set_local_root, suggest_roots, FileIndex, RootMap, Wanted};
 use p2pvc_vcs::{ChunkId, Repo};
 use std::path::{Path, PathBuf};
@@ -8,13 +10,17 @@ const COMMANDS: &[&str] = &["init", "status", "commit", "log", "checkout", "bran
 
 fn usage() {
     println!(
-        "p2pvc {}\n\nUsage: p2pvc <command>\n\nCommands:\n  init\n  status\n  commit -m <message>\n  log\n  checkout [-f] <branch|commit>\n  branch [list | create <name> | switch [-f] <name>]\n  roots [list | suggest | set <TOKEN> <path> | search [<path>]]\n  paths scan [--missing]\n\nOptions: -V, --version  -h, --help",
-        env!("CARGO_PKG_VERSION")
+        "p2pvc {}\n\nUsage: p2pvc <command>\n\nCommands:\n  init\n  status\n  commit -m <message>\n  log\n  checkout [-f] <branch|commit>\n  branch [list | create <name> | switch [-f] <name>]\n  roots [list | suggest | set <TOKEN> <path> | search [<path>]]\n  paths scan [--missing]\n{}\n\nOptions: -V, --version  -h, --help",
+        env!("CARGO_PKG_VERSION"),
+        net_cmds::USAGE
     );
 }
 
-fn author() -> String {
-    ["P2PVC_AUTHOR", "USERNAME", "USER"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_else(|| "unknown".into())
+/// Commits are signed with this device's key; the author is its public id.
+fn signed_commit(repo: &Repo, message: &str) -> p2pvc_vcs::Result<ChunkId> {
+    let to_vcs = |e: p2pvc_net::Error| p2pvc_vcs::Error::msg(e.to_string());
+    let identity = p2pvc_net::identity::Identity::open_default().map_err(to_vcs)?;
+    p2pvc_net::sync::commit_signed(repo, &identity, message).map_err(to_vcs)
 }
 
 /// `YYYY-MM-DD HH:MM:SS` (UTC) from Unix seconds.
@@ -149,7 +155,7 @@ fn command(dir: &Path, cmd: &str, rest: &[String]) -> p2pvc_vcs::Result<()> {
                 list.iter().for_each(|p| println!("{tag} {}", escape_ctrl(p)));
             }
         }
-        ("commit", [flag, message]) if flag == "-m" => println!("[{}] {}", short(&repo.commit(message, &author())?), escape_ctrl(message)),
+        ("commit", [flag, message]) if flag == "-m" => println!("[{}] {}", short(&signed_commit(&repo, message)?), escape_ctrl(message)),
         ("log", []) => {
             for (id, c) in repo.log()? {
                 println!("commit {id}\nAuthor: {}\nDate:   {} UTC\n\n    {}\n", escape_ctrl(&c.author), format_time(c.time), escape_ctrl(&c.message));
@@ -183,6 +189,12 @@ fn run_in(dir: &Path, args: &[String]) -> i32 {
                 return 1;
             }
         }
+        Some(cmd) if net_cmds::NET_COMMANDS.contains(&cmd) => {
+            if let Err(e) = net_cmds::run(dir, cmd, &args[1..]) {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        }
         Some(other) => {
             eprintln!("unknown command: {other}");
             usage();
@@ -204,9 +216,76 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::OnceLock;
+
+    /// All tests share one temporary p2pvc home (identity key and friends), never the real one.
+    fn setup() {
+        static HOME: OnceLock<tempfile::TempDir> = OnceLock::new();
+        let home = HOME.get_or_init(|| tempfile::tempdir().unwrap());
+        std::env::set_var("P2PVC_HOME", home.path());
+    }
 
     fn run(dir: &Path, args: &[&str]) -> i32 {
+        setup();
         run_in(dir, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn identity_friends_members_and_invites() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        assert_eq!(run(p, &["id"]), 0);
+        assert_eq!(run(p, &["id", "extra"]), 1);
+        assert_eq!(run(p, &["friends", "code"]), 0);
+        let mine = p2pvc_net::identity::Identity::open_default().unwrap();
+        let own_code = p2pvc_net::invite::Invite { peer: mine.id_bytes(), repo: None }.encode();
+        assert_eq!(run(p, &["friends", "add", &own_code]), 1, "cannot befriend yourself");
+        let other = p2pvc_net::invite::Invite { peer: [5; 32], repo: None }.encode();
+        let other_id = "05".repeat(32);
+        assert_eq!(run(p, &["friends", "add", &other, "--name", "Ola"]), 0);
+        assert_eq!(run(p, &["friends", "list"]), 0);
+        assert_eq!(run(p, &["friends", "verify", &other_id[..10]]), 0);
+        let typo = other.replace(&other[10..11], if &other[10..11] == "a" { "b" } else { "a" });
+        assert_eq!(run(p, &["friends", "add", &typo]), 1, "a checksum failure is refused");
+        assert_eq!(run(p, &["friends", "add", "garbage"]), 1);
+
+        // members of a repository
+        assert_eq!(run(p, &["members"]), 1); // not a repository
+        assert_eq!(run(p, &["init"]), 0);
+        assert_eq!(run(p, &["members", "add", &other_id, "--role", "read"]), 0);
+        assert_eq!(run(p, &["members", "add", &other_id, "--role", "boss"]), 1);
+        assert_eq!(run(p, &["members", "list"]), 0);
+        assert_eq!(run(p, &["invite"]), 0);
+        let info = p2pvc_net::repoinfo::RepoInfo::load(p).unwrap().unwrap();
+        assert_eq!(info.role_of(&other_id), Some(p2pvc_net::repoinfo::Role::Read));
+        assert_eq!(info.role_of(&mine.id()), Some(p2pvc_net::repoinfo::Role::Owner));
+        assert_eq!(run(p, &["members", "remove", &mine.id()]), 1, "the last owner stays");
+        assert_eq!(run(p, &["members", "remove", &other_id]), 0);
+        assert_eq!(run(p, &["friends", "remove", &other_id[..10]]), 0);
+
+        // commits are signed with this identity
+        std::fs::write(p.join("a.txt"), "a").unwrap();
+        assert_eq!(run(p, &["commit", "-m", "signed"]), 0);
+        let repo = Repo::open(p).unwrap();
+        let commit = repo.read_commit(&repo.head_commit().unwrap().unwrap()).unwrap();
+        assert_eq!(commit.author, mine.id());
+        assert!(p2pvc_net::identity::verify(&commit.author, &commit.signing_payload(), commit.sig.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn network_commands_validate_arguments_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        assert_eq!(run(p, &["clone"]), 1);
+        assert_eq!(run(p, &["clone", "notacode", "out"]), 1);
+        // a friend-only invite cannot be cloned
+        let friend_code = p2pvc_net::invite::Invite { peer: [1; 32], repo: None }.encode();
+        assert_eq!(run(p, &["clone", &friend_code, "out"]), 1);
+        assert_eq!(run(p, &["fetch"]), 1); // not a repository
+        assert_eq!(run(p, &["init"]), 0);
+        assert_eq!(run(p, &["pull"]), 1); // no .p2pvcrepo.toml yet
+        assert_eq!(run(p, &["serve", "--bogus"]), 1);
+        assert!(!p.join("out").exists());
     }
 
     #[test]

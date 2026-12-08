@@ -1,4 +1,4 @@
-﻿use crate::objects::{decode, encode, Commit, Kind, Tree, TreeEntry};
+use crate::objects::{decode, encode, Commit, Kind, Tree, TreeEntry};
 use crate::refs::Head;
 use crate::scan::{FileMeta, Files};
 use crate::{index, Error, Result};
@@ -207,6 +207,12 @@ impl Repo {
 
     /// Snapshots the whole working tree as a new commit on the current branch (or detached HEAD).
     pub fn commit(&self, message: &str, author: &str) -> Result<ChunkId> {
+        self.commit_with(message, author, None)
+    }
+
+    /// Like [`commit`](Self::commit); when `signer` is given, the commit carries `signer(payload)` (hex) as its
+    /// signature, where `author` is expected to be the signer's public key in hex.
+    pub fn commit_with(&self, message: &str, author: &str, signer: Option<&dyn Fn(&[u8]) -> String>) -> Result<ChunkId> {
         let scan = self.scan()?;
         let parent = self.head_commit()?;
         let tree = self.write_tree(&scan.files)?;
@@ -218,7 +224,11 @@ impl Repo {
             return Err(Error::msg("nothing to commit"));
         }
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let id = self.put_obj(&Commit { tree, parents: parent.into_iter().collect(), author: author.into(), time, message: message.into() })?;
+        let mut commit = Commit { tree, parents: parent.into_iter().collect(), author: author.into(), time, message: message.into(), sig: None };
+        if let Some(sign) = signer {
+            commit.sig = Some(sign(&commit.signing_payload()));
+        }
+        let id = self.put_obj(&commit)?;
         match self.head()? {
             Head::Branch(name) => self.set_branch(&name, &id)?,
             Head::Detached(_) => self.write_head(&Head::Detached(id))?,

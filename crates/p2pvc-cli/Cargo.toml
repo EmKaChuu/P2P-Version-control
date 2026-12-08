@@ -9,8 +9,10 @@ name = "p2pvc"
 path = "src/main.rs"
 
 [dependencies]
+p2pvc-net = { path = "../p2pvc-net" }
 p2pvc-pathmap = { path = "../p2pvc-pathmap" }
 p2pvc-vcs = { path = "../p2pvc-vcs" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"

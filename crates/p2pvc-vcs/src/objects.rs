@@ -43,6 +43,21 @@ pub struct Commit {
     /// Seconds since the Unix epoch.
     pub time: i64,
     pub message: String,
+    /// Hex Ed25519 signature by `author` (a public key in hex) over [`Commit::signing_payload`]; absent on local,
+    /// unsigned commits. Part of the serialized commit, so it is part of the commit id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sig: Option<String>,
+}
+
+impl Commit {
+    /// The bytes that are signed: a domain tag plus the commit serialized without its signature.
+    pub fn signing_payload(&self) -> Vec<u8> {
+        let mut unsigned = self.clone();
+        unsigned.sig = None;
+        let mut out = b"p2pvc/commit/v1\0".to_vec();
+        out.extend(encode(&unsigned).expect("a commit always serializes"));
+        out
+    }
 }
 
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -64,7 +79,7 @@ mod tests {
 
     #[test]
     fn commit_roundtrip() {
-        let c = Commit { tree: ChunkId::of(b"t"), parents: vec![ChunkId::of(b"p")], author: "me".into(), time: 42, message: "hi".into() };
+        let c = Commit { tree: ChunkId::of(b"t"), parents: vec![ChunkId::of(b"p")], author: "me".into(), time: 42, message: "hi".into(), sig: None };
         assert_eq!(decode::<Commit>(&encode(&c).unwrap()).unwrap(), c);
         assert!(decode::<Commit>(&[9, 1, 2]).is_err());
     }
