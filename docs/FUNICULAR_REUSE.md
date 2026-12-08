@@ -32,6 +32,19 @@ Toolchain Rust: portable `D:\funicular-sandbox\rust`, MSVC stable, `scripts\carg
 Czat, grupy, obecność, media, muzyka, overlay, zdalny dostęp, motywy, i18n 18 języków,
 relay HTTP skrzynki, funicular-wasm, stary plan sidecar Node z TAURI_PLAN.md.
 
+## Tryb wspólnego kodowania (co-coding) — analiza
+Tylko w Electron (`src\renderer\js\apps\code\codeSession.js`, `src\main\apps\codeProjects.js`,
+`src\shared\codeCrdt.js`, `codeSyncProtocol.js`); w Rust tylko lokalne IPC plików (`funicular-app\src\code.rs`).
+- **CRDT RGA** (`codeCrdt.js` 23–189): zbieżne scalanie edycji na żywo. Dla VCS: merge historii
+  robimy 3-way diff (np. crate `diffy`/`similar`); RGA → ewentualny przyszły tryb edycji na żywo
+  (wymaga GC tombstone'ów i indeksu zamiast skanu O(n)).
+- **Mapowanie projektu na urządzenie**: rootId = sha256(ścieżka)[:16] + rejestr `projects.json`;
+  peery widzą tylko id i nazwę projektu, nigdy ścieżek → ta sama zasada co korzenie w pathmap.
+- Skan folderu z ignorowaniem i limitami, zapis atomowy tmp+rename, manifest hashy + diff, kopie
+  zapasowe przed nadpisaniem (`codeProjects.js` 17–20, 75–137, 145–200).
+- Sprawdzenie symlinków przez kanonikalizację: `code.rs` 76–88 (lepsze niż leksykalne w Electron).
+- Braki: brak watchera plików (użyć crate `notify`), brak roli tylko-odczyt, brak historii.
+
 ## Zasady z Funicular warte przejęcia
 Testy z ukrytym oknem i tymczasowym profilem, osobny cargo target dir na worktree,
 wektory testowe JS↔Rust, komentarze po angielsku, commit lokalnie bez pushowania.

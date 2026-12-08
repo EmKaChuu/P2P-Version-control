@@ -3,7 +3,17 @@
 Status: szkic oparty na rekomendowanych odpowiedziach z kwestionariusza
 (1A 2C 3C 4C 5C 6D 7B 8D 9A 10D). Zostanie poprawiony po odpowiedziach użytkownika.
 
-Odpowiedzi użytkownika: **1D** (narzędzie ogólne, bez specjalizacji pod typ projektu).
+## Decyzje użytkownika (2026-12-08) — WIĄŻĄCE, mają pierwszeństwo przed resztą dokumentu
+1. Narzędzie ogólne, bez specjalizacji pod typ projektu.
+2. Snapshoty + gałęzie, bez automatycznego scalania binarek (konflikt = wybór wersji).
+3. Blokady dla binarek + automatyczny merge plików tekstowych.
+4. Mapowanie korzeni + wyszukiwanie brakujących plików po nazwie/hashu.
+5. Poprawianie ścieżek w plikach tekstowych ORAZ popularnych binarnych od razu (handlery formatów w rdzeniu, nie dopiero wtyczki).
+6. P2P + opcjonalny węzeł seed + relay przy trudnym NAT.
+7. Role: właściciel / zapis / tylko odczyt.
+8. Ilość lokalnej historii konfigurowalna per urządzenie.
+9. **Tylko Rust (Tauri). Nigdy Electron.** Crate `p2pvc-node` i katalog `electron/` odpadają.
+10. UI w stylu i z motywami Funicular + integracja z Eksploratorem Windows (ikony statusu, menu kontekstowe).
 
 ## 1. Cel
 Kontrola wersji dużych projektów (gry, 3D, media; GB–TB) przez sieć P2P, bez
