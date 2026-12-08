@@ -1,0 +1,124 @@
+/* Themes use the same token names as Funicular (src/renderer/css/themes): switchable through <html data-theme>. */
+
+:root,
+[data-theme="default"] {
+  --bg-primary: #141c26;
+  --bg-secondary: #1a2433;
+  --bg-elevated: #212e3f;
+  --bg-hover: #283849;
+  --bg-inset: #0e141c;
+  --accent: #5eb8e8;
+  --accent-hover: #7ec8f0;
+  --accent-muted: rgba(94, 184, 232, 0.16);
+  --accent-contrast: #0a1218;
+  --text-main: #d2dce6;
+  --text-muted: #8494a3;
+  --border: #2a3a4c;
+  --border-strong: #3d5368;
+  --danger: #e05a5a;
+  --danger-muted: rgba(224, 90, 90, 0.18);
+  --success: #3ecf8e;
+  --success-muted: rgba(62, 207, 142, 0.16);
+  --warning: #e0a84a;
+  --warning-muted: rgba(224, 168, 74, 0.18);
+  --radius: 4px;
+  --radius-lg: 8px;
+  --font-ui: "Segoe UI", "Candara", system-ui, sans-serif;
+  --font-display: "Segoe UI Semibold", "Trebuchet MS", "Segoe UI", sans-serif;
+  --font-mono: Consolas, "Cascadia Mono", "Courier New", monospace;
+  --font-display-weight: 600;
+  --letter-spacing-display: 0.02em;
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.4);
+  --focus-ring: 0 0 0 2px var(--accent-muted), 0 0 0 3px var(--accent);
+  --btn-bg: #2a475e;
+  --btn-fg: #ffffff;
+  --btn-hover-bg: #3d6a8a;
+  --btn-primary-bg: linear-gradient(180deg, #3aa0d8 0%, #1a8fc4 100%);
+  --btn-primary-fg: #041018;
+  --btn-primary-hover: linear-gradient(180deg, #5eb8e8 0%, #2a9fd0 100%);
+  --input-bg: #121a24;
+  --panel-bg: #16202d;
+  --nav-bg: #101822;
+  color-scheme: dark;
+}
+
+[data-theme="funicular"] {
+  --bg-primary: #1a1e24;
+  --bg-secondary: #242a32;
+  --bg-elevated: #2e3640;
+  --bg-hover: #3a4450;
+  --bg-inset: #12161c;
+  --accent: #c43c3c;
+  --accent-hover: #e05050;
+  --accent-muted: rgba(196, 60, 60, 0.2);
+  --accent-contrast: #f4f0ea;
+  --text-main: #e8e4de;
+  --text-muted: #8a929c;
+  --border: rgba(180, 190, 200, 0.2);
+  --border-strong: rgba(196, 60, 60, 0.55);
+  --danger: #e05050;
+  --danger-muted: rgba(224, 80, 80, 0.2);
+  --success: #6a9a78;
+  --success-muted: rgba(106, 154, 120, 0.18);
+  --warning: #c4a050;
+  --warning-muted: rgba(196, 160, 80, 0.18);
+  --radius: 6px;
+  --radius-lg: 10px;
+  --font-ui: "Segoe UI", "Trebuchet MS", sans-serif;
+  --font-display: "Segoe UI Semibold", "Trebuchet MS", sans-serif;
+  --font-display-weight: 650;
+  --letter-spacing-display: 0.06em;
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+  --focus-ring: 0 0 0 2px rgba(196, 60, 60, 0.55);
+  --btn-bg: linear-gradient(180deg, #3a4450, #2a323c);
+  --btn-fg: #e8e4de;
+  --btn-hover-bg: linear-gradient(180deg, #465260, #343e48);
+  --btn-primary-bg: linear-gradient(180deg, #d45050, #a83030);
+  --btn-primary-fg: #f8f4f0;
+  --btn-primary-hover: linear-gradient(180deg, #e06060, #c43c3c);
+  --input-bg: rgba(18, 22, 28, 0.85);
+  --panel-bg: #20262e;
+  --nav-bg: #12161c;
+  color-scheme: dark;
+}
+
+/* A light theme in the spirit of Funicular's "paper": ink on warm paper. */
+[data-theme="light"] {
+  --bg-primary: #ece6d8;
+  --bg-secondary: #f4efe4;
+  --bg-elevated: #faf6ee;
+  --bg-hover: #fff9ec;
+  --bg-inset: #ddd4c4;
+  --accent: #1a3a6b;
+  --accent-hover: #2a5290;
+  --accent-muted: rgba(26, 58, 107, 0.12);
+  --accent-contrast: #faf6ee;
+  --text-main: #1a1814;
+  --text-muted: #5a5348;
+  --border: #c4b8a4;
+  --border-strong: #1a3a6b;
+  --danger: #8b1e1e;
+  --danger-muted: rgba(139, 30, 30, 0.13);
+  --success: #2d5a3d;
+  --success-muted: rgba(45, 90, 61, 0.14);
+  --warning: #8a5e10;
+  --warning-muted: rgba(160, 112, 32, 0.16);
+  --radius: 3px;
+  --radius-lg: 6px;
+  --font-ui: "Segoe UI", system-ui, sans-serif;
+  --font-display: "Palatino Linotype", Palatino, Georgia, serif;
+  --font-display-weight: 700;
+  --letter-spacing-display: 0.03em;
+  --shadow-md: 2px 3px 0 rgba(26, 24, 20, 0.1), 0 8px 20px rgba(80, 60, 30, 0.08);
+  --focus-ring: 0 0 0 2px #1a3a6b;
+  --btn-bg: #faf6ee;
+  --btn-fg: #1a1814;
+  --btn-hover-bg: #fff9ec;
+  --btn-primary-bg: #1a3a6b;
+  --btn-primary-fg: #faf6ee;
+  --btn-primary-hover: #2a5290;
+  --input-bg: #fffdf8;
+  --panel-bg: #f4efe4;
+  --nav-bg: #e2dac8;
+  color-scheme: light;
+}
