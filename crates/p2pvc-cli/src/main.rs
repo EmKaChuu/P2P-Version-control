@@ -257,9 +257,9 @@ mod tests {
         assert_eq!(run(p, &["id", "extra"]), 1);
         assert_eq!(run(p, &["friends", "code"]), 0);
         let mine = p2pvc_net::identity::Identity::open_default().unwrap();
-        let own_code = p2pvc_net::invite::Invite { peer: mine.id_bytes(), repo: None }.encode();
+        let own_code = p2pvc_net::invite::Invite { peer: mine.id_bytes(), repo: None, genesis: None }.encode();
         assert_eq!(run(p, &["friends", "add", &own_code]), 1, "cannot befriend yourself");
-        let other = p2pvc_net::invite::Invite { peer: [5; 32], repo: None }.encode();
+        let other = p2pvc_net::invite::Invite { peer: [5; 32], repo: None, genesis: None }.encode();
         let other_id = "05".repeat(32);
         assert_eq!(run(p, &["friends", "add", &other, "--name", "Ola"]), 0);
         assert_eq!(run(p, &["friends", "list"]), 0);
@@ -298,7 +298,7 @@ mod tests {
         assert_eq!(run(p, &["clone"]), 1);
         assert_eq!(run(p, &["clone", "notacode", "out"]), 1);
         // a friend-only invite cannot be cloned
-        let friend_code = p2pvc_net::invite::Invite { peer: [1; 32], repo: None }.encode();
+        let friend_code = p2pvc_net::invite::Invite { peer: [1; 32], repo: None, genesis: None }.encode();
         assert_eq!(run(p, &["clone", &friend_code, "out"]), 1);
         assert_eq!(run(p, &["fetch"]), 1); // not a repository
         assert_eq!(run(p, &["init"]), 0);

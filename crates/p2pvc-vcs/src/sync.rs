@@ -126,16 +126,53 @@ impl Repo {
         Ok(write_atomic(&path, b"")?)
     }
 
-    /// Whether the commit passed the author/role checks of the network layer (kept apart from "complete": a commit can
-    /// be downloaded without being accepted).
-    pub fn is_verified(&self, commit: &ChunkId) -> bool {
-        self.meta.join("verified").join(commit.to_hex()).is_file()
+    fn verified_dir(&self) -> PathBuf {
+        self.meta.join("verified")
     }
 
+    /// Whether the verified set on disk belongs to the pinned genesis: its header (`verified/.genesis`) must name
+    /// exactly that commit. Without a pinned genesis no mark counts.
+    fn verified_bound_to_genesis(&self) -> bool {
+        let Ok(Some((genesis, _))) = self.genesis() else { return false };
+        fs::read_to_string(self.verified_dir().join(".genesis")).is_ok_and(|h| h.trim() == genesis.to_hex())
+    }
+
+    /// Drops every verified mark (the set is only valid for one genesis).
+    fn discard_verified(&self) -> Result<()> {
+        match fs::remove_dir_all(self.verified_dir()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether the commit passed the author/role checks of the network layer (kept apart from "complete": a commit can
+    /// be downloaded without being accepted). Marks count only while the set is bound to the pinned genesis; a set
+    /// made for another genesis (or before any pin, or by an older version) is discarded.
+    pub fn is_verified(&self, commit: &ChunkId) -> bool {
+        if !self.verified_bound_to_genesis() {
+            if self.verified_dir().exists() {
+                let _ = self.discard_verified();
+            }
+            return false;
+        }
+        self.verified_dir().join(commit.to_hex()).is_file()
+    }
+
+    /// Remembers that a commit passed the checks. Ignored (not an error) while no genesis is pinned, because marks
+    /// are meaningless without one; a set bound to a different genesis is replaced.
     pub fn mark_verified(&self, commit: &ChunkId) -> Result<()> {
-        let path = self.meta.join("verified").join(commit.to_hex());
-        fs::create_dir_all(path.parent().expect("marker has a parent"))?;
-        Ok(write_atomic(&path, b"")?)
+        let Some((genesis, _)) = self.genesis()? else { return Ok(()) };
+        if !self.verified_bound_to_genesis() {
+            self.discard_verified()?;
+        }
+        let dir = self.verified_dir();
+        fs::create_dir_all(&dir)?;
+        let header = dir.join(".genesis");
+        if !header.is_file() {
+            write_atomic(&header, genesis.to_hex().as_bytes())?;
+        }
+        Ok(write_atomic(&dir.join(commit.to_hex()), b"")?)
     }
 
     /// The pinned genesis of this repository: its root commit and the founder (author of that commit). Local
@@ -160,13 +197,34 @@ impl Repo {
         }
     }
 
-    /// Pins the genesis. Pinning the same commit again is a no-op; a different one is refused.
+    /// Pins the genesis. Pinning the same commit again is a no-op (except that it fills in a founder that was not
+    /// known yet); a different one is refused. The first pin clears any verified marks that already exist, so no mark
+    /// can predate the genesis it is bound to.
     pub fn pin_genesis(&self, commit: &ChunkId, founder: &str) -> Result<()> {
-        if let Some((old, _)) = self.genesis()? {
-            return if old == *commit { Ok(()) } else { Err(Error::msg("this repository already has a different genesis commit")) };
+        let founder = founder.to_ascii_lowercase();
+        let path = self.meta.join("genesis");
+        let text = format!("genesis = \"{}\"
+founder = \"{founder}\"
+", commit.to_hex());
+        if let Some((old, old_founder)) = self.genesis()? {
+            if old != *commit {
+                return Err(Error::msg("this repository already has a different genesis commit"));
+            }
+            if old_founder.is_empty() && !founder.is_empty() {
+                write_atomic(&path, text.as_bytes())?;
+            }
+            return Ok(());
         }
-        let text = format!("genesis = \"{}\"\nfounder = \"{}\"\n", commit.to_hex(), founder.to_ascii_lowercase());
-        Ok(write_atomic(&self.meta.join("genesis"), text.as_bytes())?)
+        self.discard_verified()?;
+        write_atomic(&path, text.as_bytes())?;
+        fs::create_dir_all(self.verified_dir())?;
+        Ok(write_atomic(&self.verified_dir().join(".genesis"), commit.to_hex().as_bytes())?)
+    }
+
+    /// Pins a genesis known in advance (from an invite code) before any history is fetched; the founder is filled in
+    /// when the root commit arrives.
+    pub fn pin_expected_genesis(&self, commit: &ChunkId) -> Result<()> {
+        self.pin_genesis(commit, "")
     }
 
     fn remote_dir(&self, peer: &str) -> Result<PathBuf> {

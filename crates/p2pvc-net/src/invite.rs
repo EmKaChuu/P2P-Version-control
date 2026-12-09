@@ -2,15 +2,21 @@
 //! repository id, and a checksum that catches typos.
 //!
 //! Format: `p2pvc1-` followed by lowercase base32 (RFC 4648 alphabet, no padding) of
-//! `version(1) | flags(1) | peer key(32) | [repo id(32)] | checksum(4)`, in dash-separated groups of 8.
-//! The checksum is the first 4 bytes of `BLAKE3("p2pvc/invite/v1" | body)`.
+//! `version(1) | flags(1) | peer key(32) | [repo id(32)] | [genesis commit id(32)] | checksum(4)`, in dash-separated
+//! groups of 8. The checksum is the first 4 bytes of `BLAKE3("p2pvc/invite/v1" | body)`.
+//!
+//! Version 1 has no genesis; version 2 may carry the repository's genesis (root) commit id, which a clone pins before
+//! fetching anything (no trust-on-first-use). Codes without a genesis are still written as version 1 and both versions
+//! are decoded.
 
 use crate::util::{hex, unhex32};
 use crate::{Error, Result};
 
 const PREFIX: &str = "p2pvc1-";
-const VERSION: u8 = 1;
+const VERSION_1: u8 = 1;
+const VERSION_2: u8 = 2;
 const FLAG_REPO: u8 = 1;
+const FLAG_GENESIS: u8 = 2;
 const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +25,8 @@ pub struct Invite {
     pub peer: [u8; 32],
     /// Repository to join, if the invite is for one.
     pub repo: Option<[u8; 32]>,
+    /// Genesis (root) commit id of that repository (needs `repo`; version 2 codes only).
+    pub genesis: Option<[u8; 32]>,
 }
 
 fn checksum(body: &[u8]) -> [u8; 4] {
@@ -63,10 +71,16 @@ fn base32_decode(s: &str) -> Option<Vec<u8>> {
 
 impl Invite {
     pub fn encode(&self) -> String {
-        let mut body = vec![VERSION, if self.repo.is_some() { FLAG_REPO } else { 0 }];
+        // A genesis only makes sense together with a repository.
+        let genesis = self.genesis.filter(|_| self.repo.is_some());
+        let flags = if self.repo.is_some() { FLAG_REPO } else { 0 } | if genesis.is_some() { FLAG_GENESIS } else { 0 };
+        let mut body = vec![if genesis.is_some() { VERSION_2 } else { VERSION_1 }, flags];
         body.extend_from_slice(&self.peer);
         if let Some(repo) = &self.repo {
             body.extend_from_slice(repo);
+        }
+        if let Some(genesis) = &genesis {
+            body.extend_from_slice(genesis);
         }
         let sum = checksum(&body);
         body.extend_from_slice(&sum);
@@ -88,16 +102,21 @@ impl Invite {
         if checksum(body) != sum {
             return Err(Error::msg("invite code checksum mismatch (typo?)"));
         }
-        if body[0] != VERSION {
-            return Err(Error::msg(format!("unsupported invite code version {}", body[0])));
-        }
+        let allowed = match body[0] {
+            VERSION_1 => FLAG_REPO,
+            VERSION_2 => FLAG_REPO | FLAG_GENESIS,
+            v => return Err(Error::msg(format!("unsupported invite code version {v}"))),
+        };
         let has_repo = body[1] & FLAG_REPO != 0;
-        if body[1] & !FLAG_REPO != 0 || body.len() != 2 + 32 + if has_repo { 32 } else { 0 } {
+        let has_genesis = body[1] & FLAG_GENESIS != 0;
+        let expected = 2 + 32 + if has_repo { 32 } else { 0 } + if has_genesis { 32 } else { 0 };
+        if body[1] & !allowed != 0 || (has_genesis && !has_repo) || body.len() != expected {
             return Err(bad());
         }
         let peer: [u8; 32] = body[2..34].try_into().expect("32 bytes");
         let repo = has_repo.then(|| body[34..66].try_into().expect("32 bytes"));
-        Ok(Invite { peer, repo })
+        let genesis = has_genesis.then(|| body[66..98].try_into().expect("32 bytes"));
+        Ok(Invite { peer, repo, genesis })
     }
 
     pub fn peer_id(&self) -> String {
@@ -106,6 +125,10 @@ impl Invite {
 
     pub fn repo_id(&self) -> Option<String> {
         self.repo.as_ref().map(|r| hex(r))
+    }
+
+    pub fn genesis_id(&self) -> Option<String> {
+        self.genesis.as_ref().map(|g| hex(g))
     }
 }
 
@@ -126,7 +149,7 @@ mod tests {
     fn roundtrip_with_and_without_repo() {
         let peer = [7u8; 32];
         for repo in [None, Some([9u8; 32])] {
-            let invite = Invite { peer, repo };
+            let invite = Invite { peer, repo, genesis: None };
             let code = invite.encode();
             assert!(code.starts_with("p2pvc1-"));
             assert_eq!(Invite::parse(&code).unwrap(), invite);
@@ -134,12 +157,38 @@ mod tests {
             assert_eq!(Invite::parse(&format!("  {}  ", code.to_uppercase().replace('-', "- "))).unwrap(), invite);
         }
         assert_eq!(parse_peer(&hex(&peer)).unwrap(), peer);
-        assert_eq!(parse_peer(&Invite { peer, repo: None }.encode()).unwrap(), peer);
+        assert_eq!(parse_peer(&Invite { peer, repo: None, genesis: None }.encode()).unwrap(), peer);
+    }
+
+    #[test]
+    fn genesis_roundtrip_and_old_codes_still_decode() {
+        let with = Invite { peer: [7; 32], repo: Some([9; 32]), genesis: Some([5; 32]) };
+        let code = with.encode();
+        assert_eq!(Invite::parse(&code).unwrap(), with);
+        assert_eq!(with.genesis_id().unwrap(), hex(&[5; 32]));
+        // without a genesis the code stays version 1 (what older builds wrote and read)
+        let old = Invite { peer: [7; 32], repo: Some([9; 32]), genesis: None };
+        let old_code = old.encode();
+        assert!(old_code.len() < code.len());
+        assert_eq!(Invite::parse(&old_code).unwrap().genesis, None);
+        // a genesis without a repository is dropped on encoding
+        let lone = Invite { peer: [7; 32], repo: None, genesis: Some([5; 32]) };
+        assert_eq!(Invite::parse(&lone.encode()).unwrap().genesis, None);
+    }
+
+    #[test]
+    fn genesis_flag_is_rejected_in_version_1_codes() {
+        // hand-built v1 body that claims a genesis
+        let mut body = vec![VERSION_1, FLAG_REPO | FLAG_GENESIS];
+        body.extend_from_slice(&[1; 32 * 3]);
+        let sum = checksum(&body);
+        body.extend_from_slice(&sum);
+        assert!(Invite::parse(&format!("{PREFIX}{}", base32_encode(&body))).is_err());
     }
 
     #[test]
     fn checksum_catches_typos_and_garbage() {
-        let code = Invite { peer: [1; 32], repo: Some([2; 32]) }.encode();
+        let code = Invite { peer: [1; 32], repo: Some([2; 32]), genesis: None }.encode();
         // change one data character
         let mut chars: Vec<char> = code.chars().collect();
         let at = chars.iter().position(|c| *c != '-').map(|_| 12).unwrap();

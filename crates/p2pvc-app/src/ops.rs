@@ -231,7 +231,9 @@ fn repo_invite(ctx: &Ctx, path: &str) -> R {
     let repo = open_repo(path)?;
     let me = identity(ctx)?;
     let info = RepoInfo::ensure(repo.root(), &me.id()).map_err(s)?;
-    Ok(json!({ "code": Invite { peer: me.id_bytes(), repo: Some(info.repo_id_bytes()) }.encode(), "repo_id": info.repo_id, "fingerprint": me.fingerprint() }))
+    let _ = p2pvc_net::roles::pin_local_genesis(&repo); // repositories older than the pin
+    let genesis = repo.genesis().map_err(s)?.map(|(g, _)| g.0);
+    Ok(json!({ "code": Invite { peer: me.id_bytes(), repo: Some(info.repo_id_bytes()), genesis }.encode(), "repo_id": info.repo_id, "fingerprint": me.fingerprint() }))
 }
 
 // ---------------------------------------------------------------- roots and paths
@@ -397,7 +399,7 @@ fn join_parse(ctx: &Ctx, input: &str) -> R {
     let repo = invite.repo_id().ok_or("Ten kod jest zaproszeniem do znajomych, nie do repozytorium (dodaj go w „Znajomi”).")?;
     let inviter = invite.peer_id();
     Ok(json!({
-        "repo_id": repo, "inviter": inviter, "inviter_fingerprint": fingerprint(&inviter),
+        "repo_id": repo, "genesis": invite.genesis_id(), "inviter": inviter, "inviter_fingerprint": fingerprint(&inviter),
         "inviter_is_friend": Friends::open(&ctx.home).contains(&inviter),
     }))
 }
@@ -406,7 +408,7 @@ fn join_parse(ctx: &Ctx, input: &str) -> R {
 
 fn friends_me(ctx: &Ctx) -> R {
     let me = identity(ctx)?;
-    Ok(json!({ "id": me.id(), "fingerprint": me.fingerprint(), "code": Invite { peer: me.id_bytes(), repo: None }.encode() }))
+    Ok(json!({ "id": me.id(), "fingerprint": me.fingerprint(), "code": Invite { peer: me.id_bytes(), repo: None, genesis: None }.encode() }))
 }
 
 fn friend_json(f: &p2pvc_net::friends::Friend) -> Value {
@@ -568,7 +570,7 @@ mod tests {
         assert!(call(&c, "friends:preview", &[json!("garbage")]).is_err());
 
         let friend_id = "05".repeat(32);
-        let code = Invite { peer: [5; 32], repo: None }.encode();
+        let code = Invite { peer: [5; 32], repo: None, genesis: None }.encode();
         let preview = call(&c, "friends:preview", &[json!(code)]).unwrap();
         assert_eq!(preview["id"], friend_id.as_str());
         assert_eq!(preview["fingerprint"].as_str().unwrap().len(), 19);

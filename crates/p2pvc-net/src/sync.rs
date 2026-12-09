@@ -6,7 +6,7 @@ use crate::identity::{short_id, Identity};
 use crate::node::{Node, PeerSet};
 use crate::policy::RepoPolicy;
 use crate::repoinfo::{RepoInfo, REPO_FILE};
-use crate::roles::{can_commit, pin_local_genesis, verify_history};
+use crate::roles::{can_commit, check_tips_agree, pin_local_genesis, verify_history};
 use crate::session::RemotePeer;
 use crate::{Error, Result};
 use p2pvc_chunkstore::ChunkId;
@@ -34,9 +34,9 @@ pub fn commit_signed(repo: &Repo, identity: &Identity, message: &str) -> Result<
     let author = identity.id();
     let sign = |payload: &[u8]| identity.sign(payload);
     let id = repo.commit_with(message, &author, Some(&sign))?;
-    repo.mark_verified(&id)?; // we just checked our own role
-    // Our own history defines the genesis when nothing is pinned yet (the very first commit).
+    // Our own history defines the genesis when nothing is pinned yet (the very first commit); marks need a pin.
     pin_local_genesis(repo).map_err(Error::msg)?;
+    repo.mark_verified(&id)?; // we just checked our own role
     Ok(id)
 }
 
@@ -126,23 +126,34 @@ pub async fn fetch(repo: &Arc<Repo>, peers: &[Arc<RemotePeer>]) -> Result<FetchR
     let fetcher = Fetcher::new(repo.clone(), peers.to_vec());
     let tips: BTreeSet<ChunkId> = advertised.iter().map(|b| b.tip).collect();
     let mut failed: std::collections::HashMap<ChunkId, String> = std::collections::HashMap::new();
+    let mut fetched = Vec::new();
     for tip in tips {
         match fetcher.fetch_closure(&tip).await {
             Err(e) => {
                 failed.insert(tip, e.to_string());
             }
-            Ok(()) => {
-                // A ref is only as valid as its commits: author roles come from the member list in the history.
-                let r = repo.clone();
-                match tokio::task::spawn_blocking(move || verify_history(&r, &tip)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(why)) => {
-                        failed.insert(tip, why);
-                    }
-                    Err(e) => {
-                        failed.insert(tip, format!("verification failed: {e}"));
-                    }
-                }
+            Ok(()) => fetched.push(tip),
+        }
+    }
+    // Without a pinned genesis all downloaded histories must agree on one root before anything is accepted.
+    let agree = {
+        let (r, tips) = (repo.clone(), fetched.clone());
+        tokio::task::spawn_blocking(move || check_tips_agree(&r, &tips)).await.unwrap_or_else(|e| Err(format!("verification failed: {e}")))
+    };
+    for tip in fetched {
+        if let Err(why) = &agree {
+            failed.insert(tip, why.clone());
+            continue;
+        }
+        // A ref is only as valid as its commits: author roles come from the member list in the history.
+        let r = repo.clone();
+        match tokio::task::spawn_blocking(move || verify_history(&r, &tip)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => {
+                failed.insert(tip, why);
+            }
+            Err(e) => {
+                failed.insert(tip, format!("verification failed: {e}"));
             }
         }
     }
@@ -197,6 +208,9 @@ pub struct CloneOptions {
     pub repo_id: [u8; 32],
     /// Peers trusted besides friends (the inviter of the invite code).
     pub pinned: Vec<String>,
+    /// Genesis (root) commit id from the invite code: pinned before anything is fetched, so only a history with
+    /// exactly that root can be cloned. `None` (plain repository id, old invite): see [`check_tips_agree`].
+    pub genesis: Option<[u8; 32]>,
     /// Overwrite existing files that differ from the repository.
     pub force: bool,
     /// This device's paths for the repository's root tokens (`TOKEN`, path), applied before the first checkout.
@@ -236,6 +250,9 @@ pub async fn clone_repo(node: &Node, home: &Path, opts: CloneOptions) -> Result<
 async fn clone_into(node: &Node, home: &Path, repo: &Arc<Repo>, opts: &CloneOptions) -> Result<CloneReport> {
     for (token, path) in &opts.roots {
         p2pvc_pathmap::preset_local_root(repo.root(), token, path)?;
+    }
+    if let Some(genesis) = opts.genesis {
+        repo.pin_expected_genesis(&ChunkId(genesis))?;
     }
     let policy = RepoPolicy { root: None, home: home.to_path_buf(), own_id: node.identity().id(), pinned: opts.pinned.clone() };
     let handle = node.join(opts.repo_id, Arc::new(policy), None).await?;

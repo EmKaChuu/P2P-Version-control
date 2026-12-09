@@ -209,18 +209,18 @@ impl Net {
             .map(|a| a.iter().filter_map(|p| Some((p.get(0)?.as_str()?.to_string(), p.get(1)?.as_str()?.to_string()))).collect())
             .unwrap_or_default();
         let timeout = Duration::from_secs(args.get(4).and_then(Value::as_u64).unwrap_or(60).clamp(5, 600));
-        let (repo_id, pinned) = match unhex32(target.trim()) {
-            Some(id) => (id, Vec::new()),
+        let (repo_id, pinned, genesis) = match unhex32(target.trim()) {
+            Some(id) => (id, Vec::new(), None),
             None => {
                 let invite = Invite::parse(&target).map_err(s)?;
-                (invite.repo.ok_or("Ten kod jest zaproszeniem do znajomych, nie do repozytorium.")?, vec![invite.peer_id()])
+                (invite.repo.ok_or("Ten kod jest zaproszeniem do znajomych, nie do repozytorium.")?, vec![invite.peer_id()], invite.genesis)
             }
         };
         let progress = |stage: &str, text: &str| emit(EVENT_PROGRESS, json!({ "op": "clone", "path": folder.to_string_lossy(), "stage": stage, "text": text }));
         progress("start", "ĹÄ…czenie z sieciÄ… P2Pâ€¦");
         let node = self.ensure_node(ctx).await?;
         progress("peers", "Szukam peera z repozytoriumâ€¦");
-        let opts = CloneOptions { folder: folder.clone(), repo_id, pinned, force, roots, timeout };
+        let opts = CloneOptions { folder: folder.clone(), repo_id, pinned, genesis, force, roots, timeout };
         // TODO: byte-level progress needs a callback in p2pvc_net::fetch (it only reports totals at the end).
         progress("fetch", "Pobieranie repozytoriumâ€¦");
         let report = clone_repo(&node, &ctx.home, opts).await.map_err(s)?;
@@ -286,7 +286,7 @@ mod tests {
         let run = |args: Vec<Value>| net.rt.block_on(net.handle(&ctx, &emit(), "net:clone", &args));
         assert!(run(vec![]).is_err());
         assert!(run(vec![json!("notacode"), json!("out")]).is_err());
-        let friend = Invite { peer: [1; 32], repo: None }.encode();
+        let friend = Invite { peer: [1; 32], repo: None, genesis: None }.encode();
         let err = run(vec![json!(friend), json!(home.path().join("out").to_string_lossy())]).unwrap_err();
         assert!(err.contains("znajomych"), "{err}");
         assert!(!home.path().join("out").exists());

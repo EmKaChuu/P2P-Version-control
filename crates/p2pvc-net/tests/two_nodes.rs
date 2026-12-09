@@ -32,6 +32,7 @@ fn opts(folder: &std::path::Path, repo_id: [u8; 32], inviter: &str, timeout: u64
         folder: folder.to_path_buf(),
         repo_id,
         pinned: vec![inviter.to_string()],
+        genesis: None,
         force: false,
         roots: vec![("LIB".into(), r"E:\work\proj".into())],
         timeout: Duration::from_secs(timeout),
@@ -82,6 +83,18 @@ async fn clone_conflicts_and_incremental_pull_over_a_local_testnet() {
     clone_repo(&node_b, hb.path(), forced).await.expect("forced clone");
     assert_eq!(fs::read_to_string(folder_c.join("readme.txt")).unwrap(), "hello\n");
     assert_eq!(fs::read_to_string(folder_c.join("keep.txt")).unwrap(), "unrelated\n");
+
+    // An invite that carries a different genesis pins it first: the peer's real history is rejected, nothing is left.
+    let mut wrong = opts(&work.path().join("wrong-genesis"), repo_id, &ia.id(), 40);
+    wrong.genesis = Some([0xee; 32]);
+    let err = clone_repo(&node_b, hb.path(), wrong).await.expect_err("wrong genesis");
+    assert!(err.to_string().contains("genesis"), "{err}");
+    assert!(!work.path().join("wrong-genesis").exists());
+    // The right genesis (the repository's root commit) clones normally.
+    let root = repo_a.read_commit(&first).unwrap().parents.first().copied().unwrap_or(first);
+    let mut right = opts(&work.path().join("right-genesis"), repo_id, &ia.id(), 40);
+    right.genesis = Some(root.0);
+    clone_repo(&node_b, hb.path(), right).await.expect("clone with the right genesis");
 
     // C is A's friend but not a member: A never admits it.
     let node_c = Node::start(ic.clone(), local_swarm_config(bootstrap.clone())).await.unwrap();

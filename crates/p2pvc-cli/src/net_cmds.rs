@@ -97,7 +97,9 @@ pub fn run(dir: &Path, cmd: &str, rest: &[String]) -> Result<()> {
             let me = Identity::open_default()?;
             let repo = Repo::discover(dir)?;
             let info = RepoInfo::ensure(repo.root(), &me.id())?;
-            println!("{}", Invite { peer: me.id_bytes(), repo: Some(info.repo_id_bytes()) }.encode());
+            let _ = p2pvc_net::roles::pin_local_genesis(&repo); // repositories older than the pin
+            let genesis = repo.genesis()?.map(|(g, _)| g.0);
+            println!("{}", Invite { peer: me.id_bytes(), repo: Some(info.repo_id_bytes()), genesis }.encode());
             println!("(the invitee needs your friend code too: p2pvc friends code; you must add them with: p2pvc members add <their id>)");
             Ok(())
         }
@@ -127,7 +129,7 @@ fn friends_cmd(home: &Path, rest: &[String]) -> Result<()> {
         "code" => {
             no_extra(&args, "friends code")?;
             let me = Identity::open_default()?;
-            println!("{}", Invite { peer: me.id_bytes(), repo: None }.encode());
+            println!("{}", Invite { peer: me.id_bytes(), repo: None, genesis: None }.encode());
             println!("fingerprint: {}", me.fingerprint());
             Ok(())
         }
@@ -222,15 +224,15 @@ fn clone_cmd(home: &Path, rest: &[String]) -> Result<()> {
         roots.push((token.to_string(), path.to_string()));
     }
     let [target, folder] = args.as_slice() else { return Err(Error::msg("usage: clone <invite|repo-id> <folder>")) };
-    let (repo_id, pinned) = match unhex32(target.trim()) {
-        Some(id) => (id, Vec::new()),
+    let (repo_id, pinned, genesis) = match unhex32(target.trim()) {
+        Some(id) => (id, Vec::new(), None),
         None => {
             let invite = Invite::parse(target)?;
-            (invite.repo.ok_or_else(|| Error::msg("this invite code is for a friend, not for a repository (use: p2pvc friends add)"))?, vec![invite.peer_id()])
+            (invite.repo.ok_or_else(|| Error::msg("this invite code is for a friend, not for a repository (use: p2pvc friends add)"))?, vec![invite.peer_id()], invite.genesis)
         }
     };
     let me = Arc::new(Identity::open_default()?);
-    let opts = CloneOptions { folder: PathBuf::from(folder), repo_id, pinned, force, roots, timeout };
+    let opts = CloneOptions { folder: PathBuf::from(folder), repo_id, pinned, genesis, force, roots, timeout };
     let rt = runtime()?;
     let report = rt.block_on(async {
         let node = Node::start(me, swarm_config()).await?;

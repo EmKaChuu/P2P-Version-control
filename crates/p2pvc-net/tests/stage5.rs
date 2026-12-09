@@ -409,3 +409,92 @@ async fn pull_merges_diverged_work_automatically_and_stops_at_conflicts() {
     // merge_signed on a branch that is already contained does nothing.
     assert_eq!(merge_signed(&repo_b, &ib, &b2, "again").unwrap(), MergeOutcome::UpToDate);
 }
+
+/// An attacker's unrelated history: own root commit, same repo id, the attacker as the only owner.
+fn evil_history(real: &Repo, ib: &Identity) -> (Arc<Repo>, tempfile::TempDir, ChunkId) {
+    let de = tempfile::tempdir().unwrap();
+    let evil_repo = Repo::init(de.path()).unwrap();
+    let info = RepoInfo::load(real.root()).unwrap().unwrap();
+    RepoInfo { version: info.version, repo_id: info.repo_id.clone(), members: vec![Member { id: ib.id(), role: Role::Owner }] }.save(de.path()).unwrap();
+    write(de.path(), "evil.txt", b"evil\n");
+    let tip = commit_signed(&evil_repo, ib, "my own root").unwrap();
+    (Arc::new(evil_repo), de, tip)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_genesis_pinned_from_an_invite_rejects_any_other_root_before_fetching() {
+    let (ia, ib) = (identity(1), identity(2));
+    let (repo_a, _, _da, _db) = two_members(&ia, &ib, Role::Write).await;
+    let root = repo_a.read_commit(&repo_a.head_commit().unwrap().unwrap()).unwrap().parents[0];
+    let (evil, _de, evil_tip) = evil_history(&repo_a, &ib);
+
+    // A fresh clone target that pinned the genesis from the invite code, then meets the attacker first.
+    let dc = tempfile::tempdir().unwrap();
+    let repo_c = Arc::new(Repo::init(dc.path()).unwrap());
+    repo_c.pin_expected_genesis(&root).unwrap();
+    let report = fetch_from(&identity(8), &repo_c, &ib, &evil).await;
+    assert!(report.remote.is_empty(), "{:?}", report.remote);
+    assert!(report.errors.join("\n").contains("genesis"), "{:?}", report.errors);
+    assert_eq!(repo_c.genesis().unwrap().unwrap().0, root);
+    assert!(!repo_c.is_verified(&evil_tip));
+
+    // The real history is accepted afterwards and the founder is learned from the root commit.
+    let report = fetch_from(&identity(8), &repo_c, &ia, &repo_a).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(report.remote.len(), 1);
+    assert_eq!(repo_c.genesis().unwrap().unwrap(), (root, ia.id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_genesis_in_the_invite_peers_with_different_roots_refuse_to_pin() {
+    let (ia, ib) = (identity(1), identity(2));
+    let (repo_a, _, _da, _db) = two_members(&ia, &ib, Role::Write).await;
+    let (evil, _de, _) = evil_history(&repo_a, &ib);
+
+    let dc = tempfile::tempdir().unwrap();
+    let repo_c = Arc::new(Repo::init(dc.path()).unwrap());
+    let c = side(&identity(8), None, 7);
+    let honest = link(&c, &side(&ia, Some(provider(&repo_a)), 1)).await.0;
+    let hostile = link(&c, &side(&ib, Some(provider(&evil)), 2)).await.0;
+    let report = fetch(&repo_c, &[honest, hostile]).await.unwrap();
+    assert!(report.remote.is_empty(), "no history may be accepted: {:?}", report.remote);
+    assert!(report.errors.join("\n").contains("different root"), "{:?}", report.errors);
+    assert!(repo_c.genesis().unwrap().is_none(), "nothing may be pinned");
+
+    // One agreeing peer is fine (trust on first use, as before).
+    let report = fetch_from(&identity(8), &repo_c, &ia, &repo_a).await;
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(repo_c.genesis().unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_verified_set_is_bound_to_the_pinned_genesis() {
+    let (ia, ib) = (identity(1), identity(2));
+    let (repo_a, repo_b, _da, _db) = two_members(&ia, &ib, Role::Write).await;
+    let head = repo_a.head_commit().unwrap().unwrap();
+    assert!(repo_b.is_verified(&head));
+
+    // Someone swaps the genesis pin: marks made for the old genesis no longer count and are dropped.
+    let (g, f) = repo_b.genesis().unwrap().unwrap();
+    fs::write(repo_b.meta_dir().join("genesis"), format!("genesis = \"{}\"\nfounder = \"{f}\"\n", ChunkId([0xee; 32]).to_hex())).unwrap();
+    assert!(!repo_b.is_verified(&head));
+    assert!(!repo_b.meta_dir().join("verified").join(head.to_hex()).exists());
+    fs::write(repo_b.meta_dir().join("genesis"), format!("genesis = \"{}\"\nfounder = \"{f}\"\n", g.to_hex())).unwrap();
+    assert!(!repo_b.is_verified(&head), "the old marks do not come back");
+
+    // A legacy set (marks without a header) is not trusted either.
+    let dl = tempfile::tempdir().unwrap();
+    let legacy = Repo::init(dl.path()).unwrap();
+    fs::create_dir_all(legacy.meta_dir().join("verified")).unwrap();
+    fs::write(legacy.meta_dir().join("verified").join(head.to_hex()), b"").unwrap();
+    legacy.pin_genesis(&g, &f).unwrap(); // the first pin clears pre-existing marks
+    assert!(!legacy.is_verified(&head));
+    legacy.mark_verified(&head).unwrap();
+    assert!(legacy.is_verified(&head));
+
+    // Marks without any pinned genesis are not recorded.
+    let dn = tempfile::tempdir().unwrap();
+    let unpinned = Repo::init(dn.path()).unwrap();
+    unpinned.mark_verified(&head).unwrap();
+    assert!(!unpinned.is_verified(&head));
+}

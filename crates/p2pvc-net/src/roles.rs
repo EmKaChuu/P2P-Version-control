@@ -113,6 +113,27 @@ fn pin_single_root(repo: &Repo, tip: &ChunkId) -> std::result::Result<(), String
     }
 }
 
+/// Before the genesis is pinned for the first time (an old invite code without a genesis): every fetched tip must
+/// lead to the same single root commit. Peers that advertise different roots are refused as a whole, so the choice of
+/// root is never left to whoever answered first. A no-op when a genesis is already pinned (or local history decides it).
+pub fn check_tips_agree(repo: &Repo, tips: &[ChunkId]) -> std::result::Result<(), String> {
+    pin_local_genesis(repo)?;
+    if repo.genesis().map_err(|e| e.to_string())?.is_some() {
+        return Ok(());
+    }
+    let mut all = HashSet::new();
+    for tip in tips {
+        all.extend(roots_of(repo, tip)?.into_iter().map(|(root, _)| root));
+    }
+    if all.len() > 1 {
+        return Err(format!(
+            "the advertised histories have {} different root commits; refusing to pin a genesis (ask for an invite code that carries it)",
+            all.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Checks every commit reachable from `tip` that was not verified before; marks them verified when all pass.
 ///
 /// Genesis pin: the repository's root commit is pinned locally (`Repo::genesis`) the first time a history is
@@ -157,7 +178,12 @@ pub fn verify_history(repo: &Repo, tip: &ChunkId) -> std::result::Result<(), Str
         }
         pending.extend(commit.parents.iter().copied());
     }
-    if pinned.is_none() {
+    if pinned.is_some() {
+        // A genesis pinned from an invite code does not know its founder yet: learn it from the root commit.
+        for (root, founder) in &roots {
+            repo.pin_genesis(root, founder).map_err(|e| e.to_string())?;
+        }
+    } else {
         let [(root, founder)] = roots.as_slice() else {
             return Err(format!("the history has {} root commits instead of one (an unrelated history was mixed in)", roots.len()));
         };
